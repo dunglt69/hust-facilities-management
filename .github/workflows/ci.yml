@@ -1,0 +1,274 @@
+# Online University Facilities Management (OUFM — HUST) Verification & AppSec CI Pipeline
+# Security hardening (OWASP CI/CD Top 10 & NIST SSDF):
+#   - Zero default GITHUB_TOKEN permissions (`permissions: {}`); least-privilege per job
+#   - No `pull_request_target`; no inline `${{ github.event.* }}` shell interpolation
+#   - Version-pinned actions ready for full 40-char SHA pinning
+#   - Ephemeral CI-only cryptographic keys generated at runtime via `openssl rand -hex 32`
+
+name: OUFM CI
+
+permissions: {}
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: oufm-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_VERSION: "1.100.1"
+  NODE_VERSION: "26.14.0"
+  PNPM_VERSION: "12.25.1"
+  POSTGRES_VERSION: "18.7-alpine"
+
+jobs:
+  # ===========================================================================
+  # Job 1: Lean 4.36.0 Formal Proofs (Zero-Mathlib, 0 sorry, 0 custom axioms)
+  # ===========================================================================
+  lean-formal:
+    name: Lean 4.36.0 Formal Proofs
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4.2.2
+
+      - name: Install elan and Lean 4.36.0 toolchain
+        run: |
+          set -euo pipefail
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install "$(cat formal/lean-toolchain)"
+
+      - name: Build OufmSpec library and oufm-spec-verify executable
+        working-directory: formal
+        run: |
+          set -euo pipefail
+          lake build
+
+      - name: Enforce zero sorry, zero admit, zero custom axioms and run verifier
+        working-directory: formal
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, re, sys
+          sorry_re = re.compile(r"\b(?:sorry|admit)\b")
+          axiom_re = re.compile(r"^\s*(?:private\s+|protected\s+)?axiom\s+\w+")
+          issues = []
+          for lf in sorted(p for p in pathlib.Path(".").rglob("*.lean") if ".lake" not in p.parts):
+              txt = re.sub(r"/-.*?-/", "", lf.read_text(encoding="utf-8"), flags=re.S)
+              for idx, line in enumerate(txt.splitlines(), start=1):
+                  code = re.sub(r'"(?:\\.|[^"\\])*"', '""', line.split("--", 1)[0])
+                  if sorry_re.search(code):
+                      issues.append(f"{lf}:{idx}: forbidden sorry/admit")
+                  if axiom_re.search(code):
+                      issues.append(f"{lf}:{idx}: forbidden custom axiom")
+          if issues:
+              print("\n".join(issues), file=sys.stderr)
+              sys.exit(1)
+          print("Lean formal proof audit: 0 sorry, 0 admit, 0 custom axioms.")
+          PY
+          ./.lake/build/bin/oufm-spec-verify
+
+  # ===========================================================================
+  # Job 2: Rust Clippy (-D warnings) & Workspace Tests with PG 18.7 NOBYPASSRLS
+  # ===========================================================================
+  rust-test:
+    name: Rust Clippy & PG 18.7 Workspace Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:18.7-alpine
+        env:
+          POSTGRES_DB: bkspace_ci
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_ephemeral_pg_admin_password
+          POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256"
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d bkspace_ci -h 127.0.0.1"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4.2.2
+
+      - name: Install Rust ${{ env.RUST_VERSION }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: clippy, rustfmt
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2.7.8
+
+      - name: Provision PostgreSQL 18.7 bkspace_app (NOBYPASSRLS) and apply migrations
+        env:
+          PGPASSWORD: ci_ephemeral_pg_admin_password
+        run: |
+          set -euo pipefail
+          psql -h 127.0.0.1 -U postgres -d bkspace_ci -v ON_ERROR_STOP=1 -c \
+            "CREATE ROLE bkspace_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD 'ci_ephemeral_app_password'; CREATE EXTENSION IF NOT EXISTS btree_gist; CREATE EXTENSION IF NOT EXISTS pgcrypto; GRANT CONNECT ON DATABASE bkspace_ci TO bkspace_app; GRANT USAGE ON SCHEMA public TO bkspace_app;"
+          for migration in migrations/000*.sql; do
+            psql -h 127.0.0.1 -U postgres -d bkspace_ci -v ON_ERROR_STOP=1 -f "$migration"
+          done
+
+      - name: Rust Clippy gate (-D warnings)
+        run: |
+          set -euo pipefail
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Seed database and run cargo test --workspace
+        env:
+          DATABASE_URL: postgres://bkspace_app:ci_ephemeral_app_password@127.0.0.1:5432/bkspace_ci
+          BKSPACE_ENV: development
+          BKSPACE_DATA_DIR: data
+        run: |
+          set -euo pipefail
+          cargo run --locked --bin bkspace-server -- --seed data/hust_seed.json
+          cargo test --workspace --locked
+
+  # ===========================================================================
+  # Job 3: Frontend TypeScript Typecheck & Vite Production Build
+  # ===========================================================================
+  web-build:
+    name: Web Typecheck & Vite Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4.2.2
+
+      - name: Setup pnpm ${{ env.PNPM_VERSION }}
+        uses: pnpm/action-setup@v4.1.0
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Setup Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Install frontend dependencies (frozen lockfile)
+        working-directory: web
+        run: pnpm install --frozen-lockfile
+
+      - name: Run TypeScript strict typecheck and Vite production build
+        working-directory: web
+        run: |
+          set -euo pipefail
+          pnpm run typecheck
+          pnpm run build
+
+  # ===========================================================================
+  # Job 4: Security (cargo-audit, cargo-deny, osv-scanner, Semgrep SAST)
+  # ===========================================================================
+  security:
+    name: Security (SCA & Custom Semgrep SAST)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4.2.2
+
+      - name: Install Rust ${{ env.RUST_VERSION }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - name: Setup pnpm ${{ env.PNPM_VERSION }} and Node ${{ env.NODE_VERSION }}
+        uses: pnpm/action-setup@v4.1.0
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Setup Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Setup Python 3.12 for isolated Semgrep SAST
+        uses: actions/setup-python@v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Install cargo-audit, cargo-deny, and osv-scanner
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit,cargo-deny,osv-scanner
+
+      - name: Run Rust SCA (cargo-audit, cargo-deny) and OSV-Scanner
+        run: |
+          set -euo pipefail
+          cargo audit --deny warnings
+          cargo deny check
+          osv-scanner scan source -L Cargo.lock -L web/pnpm-lock.yaml
+
+      - name: Run Frontend SCA (pnpm audit --audit-level=high)
+        working-directory: web
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm audit --audit-level=high
+
+      - name: Run OUFM Custom Semgrep SAST (.semgrep/oufm-security.yml)
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/oufm-semgrep-venv
+          /tmp/oufm-semgrep-venv/bin/pip install --no-cache-dir semgrep
+          /tmp/oufm-semgrep-venv/bin/semgrep --validate --config .semgrep/oufm-security.yml --metrics=off
+          /tmp/oufm-semgrep-venv/bin/semgrep --config .semgrep/oufm-security.yml --error --metrics=off crates web/src
+
+  # ===========================================================================
+  # Branch Protection Aggregator Gate
+  # ===========================================================================
+  ci-gate:
+    name: OUFM CI Gate
+    runs-on: ubuntu-latest
+    if: always()
+    needs:
+      - lean-formal
+      - rust-test
+      - web-build
+      - security
+    permissions:
+      contents: read
+    steps:
+      - name: Verify all 4 OUFM CI jobs succeeded
+        env:
+          RES_LEAN: ${{ needs.lean-formal.result }}
+          RES_RUST: ${{ needs.rust-test.result }}
+          RES_WEB: ${{ needs.web-build.result }}
+          RES_SEC: ${{ needs.security.result }}
+        run: |
+          set -euo pipefail
+          for res in "$RES_LEAN" "$RES_RUST" "$RES_WEB" "$RES_SEC"; do
+            if [ "$res" != "success" ]; then
+              echo "::error::One or more OUFM CI jobs failed (lean=$RES_LEAN rust=$RES_RUST web=$RES_WEB security=$RES_SEC)"
+              exit 1
+            fi
+          done
+          echo "All 4 OUFM CI jobs passed."

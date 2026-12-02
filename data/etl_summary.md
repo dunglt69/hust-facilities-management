@@ -1,0 +1,22 @@
+# Online University Facilities Management (OUFM) — Data & Cartography ETL Summary
+
+- **Generator & Output Paths (Repo-Relative):** Built by `scripts/build_oufm_data_and_map.py` -> `data/hust_seed.json`, `data/hust_campus_map.geojson`, and `data/etl_summary.md`.
+- **Privacy & Synthetic Personnel Policy:** 100% synthetic Vietnamese lecturer names, lab heads, seed accounts, student IDs (`2099xxxx`), and `@oufm.demo` / `@student.oufm.demo` emails. Zero real HUST personal data (`0` `@hust.edu.vn` personal emails, `0` placeholder cliché names).
+- **Local Development Seed Password:** `BKSpace@2026` (Argon2id-hashed in PostgreSQL via `crates/bk-server/src/seed.rs`; covers all 15 institutional RBAC roles across `20` synthetic accounts for standard email + password login).
+- **Organizational Catalog:** `40` units, `68` active 2026 majors, `61` student clubs/unions.
+- **Campus Governance (`51` buildings):**
+  - **Managed Buildings (`has_building_manager = true`):** `B1, C7, D8` (`3` buildings only).
+  - **Library Complex:** `TQB` (Ta Quang Buu Library, managed by Library Manager).
+  - **Direct Facilities Governance (Department of Facilities):** all remaining `47` buildings (`has_building_manager = false`).
+- **Rooms & Timetable Capacities (`14733` raw Excel rows, `14106` active single-term schedules):**
+  - Total rooms: `537` (`classroom=230`, `lecture_hall=35`, `auditorium=7`, `lab=190`, `workshop=56`, `tqb_group_study=8`, `sports=11`).
+  - Classroom / lecture hall seat range: `60..220` (`0` classrooms `< 60` seats; `C2 = 500`, `B1-103 = 600`, `TQB-501..508 = 10` seats with `min_group_size = 3`).
+  - Laboratory invariants: `190` lab rooms with `0` bookable (`is_bookable = false`), `59` managed labs with `0` requiring safety briefing (`requires_safety_briefing = false`), `0` rooms with `pc_count > capacity`, `0` non-lab rooms with `pc_count > 0`.
+- **Lecturers:** `1168` synthetic named teaching faculty (balanced `<= 5` sections/lecturer) + `269` department teaching pools.
+- **Exact 3D Campus GeoJSON (`data/hust_campus_map.geojson`):**
+  - `347` features extracted directly from OpenStreetMap HUST footprints (`max centroid drift vs tradabachkhoa = 49.5 m`).
+  - Layer breakdown: `{"campus_zone": 2, "green": 24, "water": 3, "road": 38, "walkway": 214, "building": 58, "gate": 4, "landmark": 4}`.
+  - Exact `4` official HUST gates: `Cổng Chính Số 1 Đại Cồ Việt; Cổng Đại Cồ Việt (Cổng C2); Cổng Parabol (Giải Phóng); Cổng Trần Đại Nghĩa`.
+- **Campus Walking-Time Model (`1275` unordered building pairs):**
+  - Formula: `t_walk(i, j) = (1.28 * d_hav(i, j)) / 75.0 + 1.2 * c_road(i, j)` (`v_walk = 75 m/min`, road-crossing penalty `1.2 min` across Tran Dai Nghia / Le Thanh Nghi).
+  - Verified samples: `C7 <-> D3 = 1.57 min (118 m)`, `C7 <-> D5 = 2.37 min (178 m)`, `C7 <-> TQB = 2.77 min (208 m)`, `C7 <-> B1 = 4.61 min (256 m, crosses road)`, `D3 <-> D5 = 0.79 min (60 m)`.

@@ -1,0 +1,62 @@
+# OUFM (HUST) Supply-Chain Policy (`cargo-deny 0.22.2`)
+# Enforces zero known RustSec vulnerabilities, zero yanked crates, permissive OSI licenses,
+# pure-Rust TLS (banning OpenSSL/native-tls), and crates.io-only provenance.
+
+[graph]
+all-features = false
+no-default-features = false
+
+[output]
+feature-depth = 1
+
+[advisories]
+db-urls = ["https://github.com/rustsec/advisory-db"]
+# Vulnerabilities and yanked crates fail CI by default in cargo-deny 0.22.x.
+# Any temporary ignore requires an explicit justification and expiration review.
+ignore = []
+
+[licenses]
+# Strict permissive OSI license allowlist matching OUFM's Cargo.lock
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.8
+# Targeted exception for Mozilla root-store data crate used by rustls-webpki
+exceptions = [
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
+]
+
+[licenses.private]
+ignore = false
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+allow-workspace = false
+deny = [
+    { crate = "openssl", reason = "OUFM mandates pure-Rust TLS via rustls + ring + webpki." },
+    { crate = "openssl-sys", reason = "OUFM mandates pure-Rust TLS via rustls + ring + webpki." },
+    { crate = "native-tls", reason = "OUFM mandates pure-Rust TLS via rustls + ring + webpki." },
+]
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[sources.allow-org]
+github = []
+gitlab = []
+bitbucket = []

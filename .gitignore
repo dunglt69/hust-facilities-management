@@ -1,0 +1,65 @@
+# === Academic & Course Deliverables (LOCAL ONLY — NEVER TRACKED IN GIT) ===
+academic/
+*.pptx
+*.docx
+
+# === Private Local Engineering Harness & Agent Config (LOCAL ONLY) ===
+.harness/
+.agents/
+AGENTS.md
+GEMINI.md
+memory/
+research_archive/
+*.local.md
+*.local.txt
+
+# === Secrets & Environment ===
+.env
+.env.*
+!.env.example
+
+# === Local Toolchains, PostgreSQL Cluster & Runtime State ===
+.tools/
+.pgdata/
+scratch/
+logs/
+*.pid
+*.log
+
+# === Rust & Cargo Build Outputs ===
+/target/
+**/*.rs.bk
+
+# === Node / pnpm / Vite Frontend ===
+web/node_modules/
+web/dist/
+web/.vite/
+*.tsbuildinfo
+
+# === Lean 4 Formal Build Cache ===
+formal/.lake/
+formal/build/
+
+# === Python Virtual Environments & Caches ===
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# === LaTeX Auxiliary & Intermediate Files ===
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.lof
+*.lot
+*.out
+*.synctex.gz
+*.toc
+
+# === OS Metadata ===
+.DS_Store
+Thumbs.db

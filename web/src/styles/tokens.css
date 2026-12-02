@@ -1,0 +1,156 @@
+/* ============================================================================
+   Online University Facilities Management (HUST) — Light Mode Design Tokens
+   ============================================================================ */
+
+:root {
+  color-scheme: light;
+
+  /* ---------------- TIER 1: HUST ACADEMIC PALETTE ---------------- */
+  --ks-primary-color-main:        #C02135;
+  --ks-primary-color-hover:       #A61B2D;
+  --ks-primary-color-active:      #8C1524;
+  --ks-primary-color-background:  #FDEDEE;
+  --ks-primary-color-border:      #F8CDD2;
+
+  --ks-secondary-color-main:      #F3C108;
+  --ks-secondary-color-hover:     #DAAC07;
+  --ks-tertiary-color-main:       #1A73E9;
+
+  --ks-background-color-4:        #AA1D2D;
+  --ks-background-color-5:        #E0ECFF;
+  --ks-background-color-main:     #F2F6FC;
+  --ks-background-color-white:    #FFFFFF;
+  --ks-background-color-2:        #F5F5F5;
+  --ks-background-color-backtable:#F8F8F8;
+
+  --ks-text-color-title:          #262626;
+  --ks-text-color-content:        #3B3B3B;
+  --ks-body-color-main:           #646A7C;
+  --ks-text-color-sub1:           #676767;
+  --ks-text-color-sub2:           #B8B8B8;
+
+  --ks-border-color-main:         #D9D9D9;
+  --ks-border-color-border3:      #D8D8D8;
+  --ks-border-color-outline:      #E6E6E6;
+  --ks-border-color-liner:        #F0F0F0;
+  --ks-boder-color-2:             #CCCCCC;
+
+  --ks-success-color-default:     #19AB4F;
+  --ks-success-color-background:  #EDFCF3;
+  --ks-success-color-border:      #DCFAE7;
+  --ks-warning-color-default:     #FA8C16;
+  --ks-warning-color-background:  #FFF5ED;
+  --ks-error-color-default:       #DC2626;
+  --ks-error-color-background:    #FFEBEB;
+  --ks-info-color-default:        #0D6EFD;
+
+  --ks-shadow-sm:                 0px 2px 4px 0px rgba(0, 0, 0, 0.1);
+  --ks-shadow-md:                 0px 8px 16px 0px rgba(0, 0, 0, 0.2);
+
+  /* ---------------- TYPOGRAPHY ---------------- */
+  --font-ui:   'Be Vietnam Pro', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --font-weight-normal:   400;
+  --font-weight-medium:   500;
+  --font-weight-semibold: 600;
+  --font-weight-bold:     700;
+
+  --text-xs:   0.75rem;
+  --text-sm:   0.8125rem;
+  --text-base: 0.875rem;
+  --text-md:   0.9375rem;
+  --text-lg:   1.125rem;
+  --text-h2:   1.375rem;
+
+  /* ---------------- RADII & MOTION ---------------- */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+
+  --ease-standard: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 140ms;
+  --dur-base: 200ms;
+
+  /* ---------------- Z-INDEX SCALE ---------------- */
+  --z-sticky:   30;
+  --z-header:   50;
+  --z-dropdown: 100;
+  --z-modal:    200;
+  --z-toast:    400;
+
+  /* ---------------- TIER 2: SEMANTIC TOKENS (LIGHT ONLY) ---------------- */
+  --bg-canvas:           var(--ks-background-color-white);
+  --bg-surface:          var(--ks-background-color-white);
+  --bg-surface-soft:     var(--ks-background-color-backtable);
+  --bg-table-header:     var(--ks-background-color-5);
+  --border-table-head:   #CBDDF7;
+  --bg-row-hover:        #F8FBFF;
+  --bg-brand-header:     var(--ks-background-color-4);
+  --bg-qldt-footer:      var(--ks-background-color-main);
+
+  --text-heading:        var(--ks-text-color-title);
+  --text-primary:        var(--ks-text-color-title);
+  --text-nav:            var(--ks-text-color-title);
+  --text-secondary:      var(--ks-text-color-content);
+  --text-muted:          var(--ks-body-color-main);
+  --text-on-brand:       var(--ks-background-color-white);
+
+  --border-subtle:       var(--ks-border-color-main);
+  --border-hair:         var(--ks-border-color-liner);
+  --border-strong:       var(--ks-boder-color-2);
+  --border-control:      var(--ks-border-color-main);
+
+  --action-primary:        var(--ks-primary-color-main);
+  --action-primary-hover:  var(--ks-primary-color-hover);
+  --action-primary-active: var(--ks-primary-color-active);
+  --action-primary-soft:   var(--ks-primary-color-background);
+  --action-primary-border: var(--ks-primary-color-border);
+  --action-accent:         var(--ks-primary-color-main);
+  --crumb-active:          var(--ks-primary-color-main);
+
+  --accent-gold:      var(--ks-secondary-color-main);
+  --accent-gold-ink:  #7A5800;
+  --accent-gold-soft: #FEF9E7;
+  --accent-link:      var(--ks-tertiary-color-main);
+  --focus-ring:       var(--ks-text-color-title);
+
+  --status-free-bg:  var(--ks-success-color-background);
+  --status-free-ink: #127A38;
+  --status-free-dot: var(--ks-success-color-default);
+
+  --status-warn-bg:  var(--ks-warning-color-background);
+  --status-warn-ink: #B25000;
+  --status-warn-dot: var(--ks-warning-color-default);
+
+  --status-err-bg:   var(--ks-error-color-background);
+  --status-err-ink:  var(--ks-primary-color-main);
+  --status-err-dot:  var(--ks-error-color-default);
+
+  --status-busy-bg:  var(--ks-background-color-5);
+  --status-busy-ink: var(--ks-tertiary-color-main);
+  --status-busy-dot: var(--ks-tertiary-color-main);
+
+  --shadow-sm:  var(--ks-shadow-sm);
+  --shadow-nav: var(--ks-shadow-sm);
+  --shadow-md:  0 10px 28px rgba(0, 0, 0, 0.16);
+
+  /* ---------------- TIER 3: COMPONENT TOKENS ---------------- */
+  --header-strip-height:  38px;
+  --header-nav-height:    66px;
+  --header-total-height:  104px;
+  --table-cell-pad-x:     14px;
+  --table-cell-pad-y:     11px;
+  --drawer-width-desktop: 448px;
+  --pin-font-tracking:    0.16em;
+  accent-color:           var(--action-primary);
+}
+
+@media (max-width: 639px) {
+  :root {
+    --header-strip-height: 34px;
+    --header-nav-height:   54px;
+    --header-total-height: 88px;
+  }
+}

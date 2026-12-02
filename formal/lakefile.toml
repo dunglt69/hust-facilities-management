@@ -1,0 +1,10 @@
+name = "oufm-spec"
+version = "0.1.0"
+defaultTargets = ["OufmSpec", "oufm-spec-verify"]
+
+[[lean_lib]]
+name = "OufmSpec"
+
+[[lean_exe]]
+name = "oufm-spec-verify"
+root = "Main"
