@@ -1,0 +1,30 @@
+cff-version: 1.2.0
+title: "Online University Facilities Management (OUFM)"
+message: "If you use or reference this software in your work, please cite it using the metadata below."
+type: software
+authors:
+  - family-names: "Le"
+    given-names: "Tri Dung"
+    alias: "dunglt69"
+repository-code: "https://github.com/dunglt69/hust-facilities-management"
+url: "https://github.com/dunglt69/hust-facilities-management"
+abstract: >-
+  A server-authoritative campus facilities management platform modeled on
+  Hanoi University of Science and Technology (HUST), combining Rust (Axum 0.8),
+  PostgreSQL 18.7 (FORCE RLS and btree_gist exclusion locks), React 19 with
+  MapLibre GL 3D campus mapping, a 5-axis Pareto-CRITIC room recommender, and
+  121 machine-checked Lean 4.36.0 formal proofs.
+keywords:
+  - facilities-management
+  - rust
+  - axum
+  - postgresql
+  - row-level-security
+  - react
+  - typescript
+  - maplibre-gl
+  - lean4
+  - formal-verification
+license: MIT
+version: "1.0.0"
+date-released: "2026-12-03"

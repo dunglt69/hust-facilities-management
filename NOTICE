@@ -1,0 +1,37 @@
+Third-Party Attribution, Trademark & Data Notice
+================================================
+
+This repository's original source code is licensed under the MIT License
+(see LICENSE). The following third-party assets, institutional references,
+and open datasets are NOT covered by the MIT License and remain subject to
+their respective owners' rights and licenses:
+
+1. Hanoi University of Science and Technology (HUST)
+   - Official Website: https://hust.edu.vn
+   - Organizational Structure Reference:
+     https://hust.edu.vn/en/organization/organizational-structure-550597.html
+   - Institutional Portal UI Reference: https://qldt.hust.edu.vn
+   - Assets: Official HUST emblem (`web/public/img/hust-crest.png`) and campus
+     hero photograph (`web/public/img/hust-campus-hero.jpg`).
+   - Status: All HUST names, emblems, trademarks, and campus imagery remain the
+     exclusive property of Hanoi University of Science and Technology. They are
+     included strictly for non-commercial educational demonstration. This project
+     is NOT affiliated with, endorsed by, or an official service of HUST.
+   - Privacy: All seeded user accounts, personnel names, emails (`@oufm.demo`,
+     `@student.oufm.demo`), and student/staff IDs are 100% synthetic.
+
+2. OpenStreetMap Geospatial Data
+   - Asset: `data/hust_campus_map.geojson` (campus building footprints, roads,
+     walkways, courtyards, water bodies, and gate coordinates).
+   - Attribution: Map data © OpenStreetMap contributors
+     (https://www.openstreetmap.org/copyright).
+   - License: Open Database License (ODbL) v1.0
+     (https://opendatacommons.org/licenses/odbl/1-0/).
+
+3. Core Open-Source Dependencies & Fonts
+   - Backend: Rust, Axum, Tokio, SQLx, Argon2, RustCrypto (`aes-gcm`, `hmac`,
+     `sha2`), `flate2` (MIT / Apache-2.0 — audited via `deny.toml`).
+   - Database: PostgreSQL 18.7 (PostgreSQL License).
+   - Frontend: React 19, TypeScript, Vite, Tailwind CSS, Base UI, TanStack
+     Query, MapLibre GL JS (BSD-3-Clause / MIT).
+   - Formal Verification: Lean 4.36.0 (Apache-2.0).

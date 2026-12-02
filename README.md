@@ -1,8 +1,16 @@
 # Online University Facilities Management (OUFM)
 
-Full-stack campus room availability, 3D geospatial directory, multi-workflow booking, laboratory PIN vault, and 4-tier incident governance platform modeled on Hanoi University of Science and Technology (HUST).
+[![CI](https://github.com/dunglt69/hust-facilities-management/actions/workflows/ci.yml/badge.svg)](https://github.com/dunglt69/hust-facilities-management/actions/workflows/ci.yml)
+[![Rust](https://img.shields.io/badge/Rust-Edition_2024-DEA584?style=flat&logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Axum](https://img.shields.io/badge/Axum-0.8.9-3B82F6?style=flat)](https://github.com/tokio-rs/axum)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-18.7_RLS_+_GiST-4169E1?style=flat&logo=postgresql&logoColor=white)](https://www.postgresql.org/)
+[![React](https://img.shields.io/badge/React-19.3-61DAFB?style=flat&logo=react&logoColor=black)](https://react.dev/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-5.8-3178C6?style=flat&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+[![MapLibre GL](https://img.shields.io/badge/MapLibre_GL-5.3_3D-396CB2?style=flat)](https://maplibre.org/)
+[![Lean 4](https://img.shields.io/badge/Lean_4.36.0-121_Theorems_%7C_0_Sorry-7C3AED?style=flat)](https://lean-lang.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT_(Code)-22C55E?style=flat)](LICENSE)
 
-`Rust (Axum 0.8)` · `PostgreSQL 18.7 (FORCE RLS + GiST)` · `React 19 + TypeScript + MapLibre GL 3D` · `Lean 4.36.0 Formal Proofs`
+Full-stack campus room availability, 3D geospatial directory, multi-workflow booking, laboratory PIN vault, and 4-tier incident governance platform modeled on Hanoi University of Science and Technology (HUST).
 
 > **Notice:** Educational and portfolio software project — not an official website of Hanoi University of Science and Technology (HUST). All seeded user accounts and personnel names are synthetic.
 
@@ -159,7 +167,31 @@ Running `--seed data/hust_seed.json` (`crates/bk-server/src/seed.rs`) provisions
 
 ---
 
-## Repository
+## Third-Party Attribution & Trademark Notice
 
-- **Source:** [https://github.com/dunglt69/hust-facilities-management](https://github.com/dunglt69/hust-facilities-management)
-- **License:** MIT
+- **Hanoi University of Science and Technology (HUST):** The institutional emblem (`web/public/img/hust-crest.png`), campus hero photograph (`web/public/img/hust-campus-hero.jpg`), institutional portal layout reference ([qldt.hust.edu.vn](https://qldt.hust.edu.vn)), and official organizational taxonomy ([hust.edu.vn/en/organization/organizational-structure-550597.html](https://hust.edu.vn/en/organization/organizational-structure-550597.html)) belong to **Hanoi University of Science and Technology** ([hust.edu.vn](https://hust.edu.vn)). They are excluded from the MIT source-code license and used strictly for non-commercial educational demonstration without official endorsement.
+- **OpenStreetMap:** Campus building polygons, walkways, roads, water bodies, and gate coordinates in `data/hust_campus_map.geojson` are derived from map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), licensed under **ODbL 1.0**.
+- See [NOTICE](NOTICE) for full third-party license and attribution details.
+
+---
+
+## Citation
+
+If you use or reference this repository, click **"Cite this repository"** in the GitHub sidebar (powered by [CITATION.cff](CITATION.cff)) or use the BibTeX entry below:
+
+```bibtex
+@software{le2026oufm,
+  author  = {Le, Tri Dung},
+  title   = {Online University Facilities Management (OUFM)},
+  year    = {2026},
+  version = {1.0.0},
+  url     = {https://github.com/dunglt69/hust-facilities-management}
+}
+```
+
+---
+
+## License & Repository
+
+- **Source Code License:** [MIT License](LICENSE) *(applies to original source code only; third-party trademarks, institutional media, and OSM map data are excluded — see [NOTICE](NOTICE))*.
+- **Repository:** [https://github.com/dunglt69/hust-facilities-management](https://github.com/dunglt69/hust-facilities-management)
