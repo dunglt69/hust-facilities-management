@@ -1,6 +1,6 @@
 # Online University Facilities Management (OUFM)
 
-**Version 2.0.0** · [Upgrade from 1.0.0](#upgrade-from-100)
+**Version 2.0.0**
 
 [![CI](https://github.com/dunglt69/hust-facilities-management/actions/workflows/ci.yml/badge.svg)](https://github.com/dunglt69/hust-facilities-management/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/Rust-Edition_2024-DEA584?style=flat&logo=rust&logoColor=white)](https://www.rust-lang.org/)
@@ -118,12 +118,6 @@ cargo run --release --bin bkspace-server
 On Windows PowerShell you can also run `.\scripts\run-dev.ps1` (and `.\scripts\db-stop.ps1` to stop the isolated `.pgdata` cluster).
 
 ---
-
-## Upgrade from 1.0.0
-
-1. Back up the database and stop the old backend. For a database at migration `0007`, apply `0008_lab_and_role_authorization.sql` and then `0009_incident_room_authorization.sql` using an administrator connection. Keep the existing database and data.
-2. Build the frontend and deploy it with the updated backend. See the [API contract](docs/API_CONTRACT.md) for the check-in receipt, duplicate incident response, and SSE changes.
-3. Review standing lab grants that overlapped approved exceptions. Reissue valid grants where the original access interval could not be recovered. Review legacy room closures whose original room status was not recorded.
 
 ## Verification & Formal Proofs
 
