@@ -6,10 +6,11 @@ use axum::http::StatusCode;
 use bk_domain::audit::AuditOutcome;
 use bk_domain::policy::{BookingPurpose, BuildingGovernanceTier, HustRole, PolicyEngine};
 use bk_domain::recommender::{RoomCandidateInput, RoomRecommendationRequest, recommend_rooms};
-use bk_domain::time_slots::{MinuteRange, is_after_hours, weekday_to_hust_dow};
+use bk_domain::time_slots::weekday_to_hust_dow;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use time::{Duration, OffsetDateTime};
+use sqlx::{Postgres, Transaction};
+use time::{Duration, OffsetDateTime, Time};
 use uuid::Uuid;
 
 use crate::auth::random_bytes;
@@ -17,13 +18,118 @@ use crate::db::{
     RlsContext, acquire_room_advisory_locks, append_audit_in_tx, begin_rls_tx, set_rls_context,
 };
 use crate::error::ApiError;
+use crate::handlers::timetable::TIMETABLE_LOCK_NAMESPACE;
 use crate::handlers::{
-    ICT_OFFSET, booking_purpose_str, extract_equipment_tags, format_rfc3339, ict_date_min_to_utc,
-    parse_booking_purpose, parse_building_tier, parse_iso_date, parse_rfc3339, parse_room_kind,
-    parse_room_status, parse_weight_preset, resolve_query_window,
+    ICT_OFFSET, booking_purpose_str, compute_week_for_date, extract_equipment_tags, format_rfc3339,
+    ict_date_min_to_utc, parse_booking_purpose, parse_building_tier, parse_iso_date, parse_rfc3339,
+    parse_room_kind, parse_room_status, parse_weight_preset, resolve_query_window,
 };
 use crate::middleware::AuthenticatedUser;
 use crate::state::AppState;
+
+const BOOKING_QUOTA_LOCK_NAMESPACE: i32 = 5;
+
+fn is_booking_after_hours(start_at: OffsetDateTime, end_at: OffsetDateTime) -> bool {
+    let start = start_at.to_offset(ICT_OFFSET);
+    let end = end_at.to_offset(ICT_OFFSET);
+    start.date() != end.date()
+        || weekday_to_hust_dow(start.weekday()) >= 7
+        || end.time() > time::macros::time!(18:00)
+}
+
+fn needs_broader_endorsement(
+    attendee_count: i32,
+    has_external_guests: bool,
+    after_hours: bool,
+    start_at: OffsetDateTime,
+    end_at: OffsetDateTime,
+) -> bool {
+    attendee_count >= 100
+        || has_external_guests
+        || after_hours
+        || is_booking_after_hours(start_at, end_at)
+}
+
+fn quota_week(start_at: OffsetDateTime) -> (OffsetDateTime, OffsetDateTime) {
+    let start = start_at.to_offset(ICT_OFFSET);
+    let monday =
+        start.date() - Duration::days(i64::from(start.weekday().number_days_from_monday()));
+    let opens = monday.with_time(Time::MIDNIGHT).assume_offset(ICT_OFFSET);
+    (opens, opens + Duration::weeks(1))
+}
+
+/// Check the same timetable used by availability while excluding concurrent timetable replacement.
+pub(crate) async fn ensure_timetable_available(
+    tx: &mut Transaction<'_, Postgres>,
+    room_id: Uuid,
+    start_at: OffsetDateTime,
+    end_at: OffsetDateTime,
+) -> Result<(), ApiError> {
+    if end_at <= start_at || end_at - start_at > Duration::weeks(1) {
+        return Err(ApiError::bad_request(
+            "invalid_time_range",
+            "Khoảng thời gian đặt phòng không hợp lệ.",
+        ));
+    }
+
+    sqlx::query("SELECT pg_advisory_xact_lock_shared($1, 0)")
+        .bind(TIMETABLE_LOCK_NAMESPACE)
+        .execute(&mut **tx)
+        .await?;
+
+    let end_date = end_at.to_offset(ICT_OFFSET).date();
+    let mut date = start_at.to_offset(ICT_OFFSET).date();
+    loop {
+        let day_start = date.with_time(Time::MIDNIGHT).assume_offset(ICT_OFFSET);
+        let conflict: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM public.tkb_schedules \
+             WHERE room_id = $1 AND day_of_week = $2 AND $3 = ANY(weeks) \
+               AND $4::timestamptz + start_min * interval '1 minute' < $6 \
+               AND $4::timestamptz + end_min * interval '1 minute' > $5)",
+        )
+        .bind(room_id)
+        .bind(weekday_to_hust_dow(date.weekday()))
+        .bind(compute_week_for_date(date))
+        .bind(day_start)
+        .bind(start_at.max(day_start))
+        .bind(end_at.min(day_start + Duration::days(1)))
+        .fetch_one(&mut **tx)
+        .await?;
+        if conflict {
+            return Err(ApiError::conflict(
+                "room_conflict",
+                "Phòng đã có lớp học trong thời gian yêu cầu.",
+            ));
+        }
+        if date == end_date {
+            break;
+        }
+        date = date.next_day().ok_or_else(|| {
+            ApiError::bad_request("invalid_time_range", "Ngày đặt phòng ngoài phạm vi.")
+        })?;
+    }
+    Ok(())
+}
+
+async fn ensure_bookable_room_state(
+    tx: &mut Transaction<'_, Postgres>,
+    room_id: Uuid,
+) -> Result<(), ApiError> {
+    let (kind, bookable, status): (String, bool, String) = sqlx::query_as(
+        "SELECT kind::text, is_bookable, status::text FROM public.rooms WHERE id = $1 FOR SHARE",
+    )
+    .bind(room_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    PolicyEngine::validate_room_bookable(parse_room_kind(&kind), bookable)?;
+    if matches!(status.as_str(), "maintenance" | "closed") {
+        return Err(ApiError::conflict(
+            "room_conflict",
+            "Phòng hiện đang bảo trì hoặc đóng cửa.",
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Deserialize)]
 pub struct RecommendRoomsPayload {
@@ -310,6 +416,8 @@ struct BookingFullRow {
     checked_in_at: Option<OffsetDateTime>,
     checkin_qr_token: Option<String>,
     created_at: OffsetDateTime,
+    checkin_building_id: Uuid,
+    checkin_is_library: bool,
 }
 
 fn approver_authority_label(
@@ -344,7 +452,13 @@ fn map_booking_row(r: BookingFullRow, auth: &AuthenticatedUser) -> BookingDto {
     let authority =
         approver_authority_label(&r.purpose, tier, r.has_building_manager, r.lab_id.is_some());
 
-    let is_large = r.attendee_count >= 100 || r.has_external_guests || r.is_after_hours;
+    let is_large = needs_broader_endorsement(
+        r.attendee_count,
+        r.has_external_guests,
+        r.is_after_hours,
+        r.start_at,
+        r.end_at,
+    );
     let can_endorse = r.status == "pending_endorsement"
         && PolicyEngine::can_endorse_booking(&auth.actor, r.requester_id, r.unit_id, is_large)
             .is_ok();
@@ -376,12 +490,12 @@ fn map_booking_row(r: BookingFullRow, auth: &AuthenticatedUser) -> BookingDto {
                 .has_building_role(HustRole::BuildingManager, r.building_id));
 
     let can_checkin = r.status == "approved"
-        && (r.requester_id == auth.user_id
-            || auth.actor.has_role(HustRole::LibraryManager)
-            || auth.actor.has_role(HustRole::SecurityGuard)
-            || auth
-                .actor
-                .has_building_role(HustRole::BuildingManager, r.building_id));
+        && can_check_in(
+            auth,
+            r.requester_id,
+            r.checkin_building_id,
+            r.checkin_is_library,
+        );
 
     let reviewed_by_name = if r.purpose == "tqb_group_study"
         && r.reviewed_by_name.is_none()
@@ -445,7 +559,9 @@ SELECT br.id, br.request_code, br.requester_id, \
        br.requires_endorsement, br.status::text AS status, \
        br.endorsed_by, endu.full_name AS endorsed_by_name, br.endorsed_at, \
        revu.full_name AS reviewed_by_name, br.reviewed_at, \
-       br.decision_reason, br.checked_in_at, br.checkin_qr_token, br.created_at \
+       br.decision_reason, br.checked_in_at, br.checkin_qr_token, br.created_at, \
+       COALESCE(checkin_building.id, b.id) AS checkin_building_id, \
+       COALESCE(checkin_building.governance_tier, b.governance_tier) = 'library_complex' AS checkin_is_library \
 FROM public.booking_requests br \
 JOIN public.users req ON req.id = br.requester_id \
 JOIN public.rooms r ON r.id = br.room_id \
@@ -454,6 +570,9 @@ LEFT JOIN public.labs l ON l.room_id = r.id \
 LEFT JOIN public.student_clubs c ON c.id = br.club_id \
 LEFT JOIN public.users endu ON endu.id = br.endorsed_by \
 LEFT JOIN public.users revu ON revu.id = br.reviewed_by \
+LEFT JOIN public.room_allocations checkin_allocation ON checkin_allocation.booking_request_id = br.id \
+LEFT JOIN public.rooms checkin_room ON checkin_room.id = checkin_allocation.room_id \
+LEFT JOIN public.buildings checkin_building ON checkin_building.id = checkin_room.building_id \
 WHERE br.id = $1";
 
 const BOOKING_LIST_SQL: &str = "\
@@ -469,7 +588,9 @@ SELECT br.id, br.request_code, br.requester_id, \
        br.requires_endorsement, br.status::text AS status, \
        br.endorsed_by, endu.full_name AS endorsed_by_name, br.endorsed_at, \
        revu.full_name AS reviewed_by_name, br.reviewed_at, \
-       br.decision_reason, br.checked_in_at, br.checkin_qr_token, br.created_at \
+       br.decision_reason, br.checked_in_at, br.checkin_qr_token, br.created_at, \
+       COALESCE(checkin_building.id, b.id) AS checkin_building_id, \
+       COALESCE(checkin_building.governance_tier, b.governance_tier) = 'library_complex' AS checkin_is_library \
 FROM public.booking_requests br \
 JOIN public.users req ON req.id = br.requester_id \
 JOIN public.rooms r ON r.id = br.room_id \
@@ -478,6 +599,9 @@ LEFT JOIN public.labs l ON l.room_id = r.id \
 LEFT JOIN public.student_clubs c ON c.id = br.club_id \
 LEFT JOIN public.users endu ON endu.id = br.endorsed_by \
 LEFT JOIN public.users revu ON revu.id = br.reviewed_by \
+LEFT JOIN public.room_allocations checkin_allocation ON checkin_allocation.booking_request_id = br.id \
+LEFT JOIN public.rooms checkin_room ON checkin_room.id = checkin_allocation.room_id \
+LEFT JOIN public.buildings checkin_building ON checkin_building.id = checkin_room.building_id \
 WHERE ($1::text IS NULL OR br.status::text = $1) \
   AND ($2::text IS NULL OR br.purpose::text = $2) \
   AND ($3::text IS NULL OR UPPER(r.code) = UPPER($3)) \
@@ -585,8 +709,7 @@ pub async fn create_booking(
         }
     };
 
-    let dur_mins = (end_at - start_at).whole_minutes();
-    if !(15..=720).contains(&dur_mins) {
+    if !(Duration::minutes(15)..=Duration::hours(12)).contains(&(end_at - start_at)) {
         return Err(ApiError::bad_request(
             "invalid_time_range",
             "Thời lượng đặt phòng phải từ 15 phút đến 12 giờ và end_at > start_at.",
@@ -687,14 +810,19 @@ pub async fn create_booking(
                 "Đặt phòng học nhóm TQB chỉ áp dụng cho các phòng học nhóm Thư viện Tạ Quang Bửu (TQB-501..508).",
             ));
         }
-        let week_start = start_at - Duration::days(3);
-        let week_end = start_at + Duration::days(4);
+        // Serialize quota decisions by requester, including requests for different rooms.
+        sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2::uuid::text))")
+            .bind(BOOKING_QUOTA_LOCK_NAMESPACE)
+            .bind(auth.user_id)
+            .execute(&mut *tx)
+            .await?;
+        let (week_start, week_end) = quota_week(start_at);
         let weekly_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*)::bigint FROM public.booking_requests \
              WHERE requester_id = $1 \
                AND purpose = 'tqb_group_study' \
                AND status IN ('approved', 'checked_in', 'pending_approval') \
-               AND time_range && tstzrange($2, $3, '[)')",
+               AND lower(time_range) >= $2 AND lower(time_range) < $3",
         )
         .bind(auth.user_id)
         .bind(week_start)
@@ -710,14 +838,7 @@ pub async fn create_booking(
         }
     }
 
-    let start_ict = start_at.to_offset(ICT_OFFSET);
-    let end_ict = end_at.to_offset(ICT_OFFSET);
-    let s_min = (i16::from(start_ict.hour()) * 60 + i16::from(start_ict.minute())).clamp(0, 1439);
-    let e_min =
-        (i16::from(end_ict.hour()) * 60 + i16::from(end_ict.minute())).clamp(s_min + 1, 1440);
-    let after_hours = MinuteRange::new(s_min, e_min)
-        .map(|mr| is_after_hours(mr, weekday_to_hust_dow(start_ict.weekday())))
-        .unwrap_or(false);
+    let after_hours = is_booking_after_hours(start_at, end_at);
 
     let requires_endorsement = purpose == BookingPurpose::ClubEvent;
     let initial_status = match purpose {
@@ -751,6 +872,8 @@ pub async fn create_booking(
     // If TQB auto-approve, acquire room advisory lock BEFORE insert
     if initial_status == "approved" {
         acquire_room_advisory_locks(&mut tx, &[room.id]).await?;
+        ensure_timetable_available(&mut tx, room.id, start_at, end_at).await?;
+        ensure_bookable_room_state(&mut tx, room.id).await?;
     }
 
     let booking_id: Uuid = sqlx::query_scalar(
@@ -854,10 +977,13 @@ pub async fn endorse_booking(
         attendee_count: i32,
         has_external_guests: bool,
         is_after_hours: bool,
+        start_at: OffsetDateTime,
+        end_at: OffsetDateTime,
     }
     let cur: Row = sqlx::query_as(
         "SELECT requester_id, unit_id, status::text AS status, attendee_count, \
-                has_external_guests, is_after_hours \
+                has_external_guests, is_after_hours, \
+                lower(time_range) AS start_at, upper(time_range) AS end_at \
          FROM public.booking_requests WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
@@ -875,7 +1001,13 @@ pub async fn endorse_booking(
         ));
     }
 
-    let is_large = cur.attendee_count >= 100 || cur.has_external_guests || cur.is_after_hours;
+    let is_large = needs_broader_endorsement(
+        cur.attendee_count,
+        cur.has_external_guests,
+        cur.is_after_hours,
+        cur.start_at,
+        cur.end_at,
+    );
     PolicyEngine::can_endorse_booking(&auth.actor, cur.requester_id, cur.unit_id, is_large)?;
 
     let now = OffsetDateTime::now_utc();
@@ -982,6 +1114,8 @@ pub async fn approve_booking(
 
     // Acquire sorted room advisory lock BEFORE mutating allocations
     acquire_room_advisory_locks(&mut tx, &[cur.room_id]).await?;
+    ensure_timetable_available(&mut tx, cur.room_id, cur.start_at, cur.end_at).await?;
+    ensure_bookable_room_state(&mut tx, cur.room_id).await?;
 
     let now = OffsetDateTime::now_utc();
     let qr_token = format!("bk-qr-{}", hex::encode(random_bytes::<10>()?));
@@ -1064,10 +1198,19 @@ pub async fn reject_booking(
         lab_id: Option<Uuid>,
         unit_id: Option<Uuid>,
         status: String,
+        attendee_count: i32,
+        has_external_guests: bool,
+        is_after_hours: bool,
+        start_at: OffsetDateTime,
+        end_at: OffsetDateTime,
+        endorsed_by: Option<Uuid>,
+        requires_endorsement: bool,
     }
     let cur: Row = sqlx::query_as(
         "SELECT br.requester_id, b.id AS building_id, b.governance_tier::text AS building_tier, \
-                b.has_building_manager, l.id AS lab_id, br.unit_id, br.status::text AS status \
+                b.has_building_manager, l.id AS lab_id, br.unit_id, br.status::text AS status, \
+                br.attendee_count, br.has_external_guests, br.is_after_hours, br.endorsed_by, \
+                br.requires_endorsement, lower(br.time_range) AS start_at, upper(br.time_range) AS end_at \
          FROM public.booking_requests br \
          JOIN public.rooms r ON r.id = br.room_id \
          JOIN public.buildings b ON b.id = r.building_id \
@@ -1079,32 +1222,38 @@ pub async fn reject_booking(
     .await?
     .ok_or_else(|| ApiError::not_found("Không tìm thấy yêu cầu đặt phòng"))?;
 
-    if !matches!(
-        cur.status.as_str(),
-        "pending_endorsement" | "pending_approval"
-    ) {
-        return Err(ApiError::conflict(
-            "invalid_state_transition",
-            "Chỉ có thể từ chối các yêu cầu đang chờ duyệt.",
-        ));
-    }
-
-    let can_endorse_reject = cur.status == "pending_endorsement"
-        && PolicyEngine::can_endorse_booking(&auth.actor, cur.requester_id, cur.unit_id, true)
-            .is_ok();
-    let can_approve_reject = PolicyEngine::can_approve_booking(
-        &auth.actor,
-        cur.requester_id,
-        None,
-        false,
-        cur.building_id,
-        parse_building_tier(&cur.building_tier),
-        cur.has_building_manager,
-        cur.lab_id,
-        cur.unit_id,
-    )
-    .is_ok();
-    if !can_endorse_reject && !can_approve_reject {
+    let authorization = match cur.status.as_str() {
+        "pending_endorsement" => PolicyEngine::can_endorse_booking(
+            &auth.actor,
+            cur.requester_id,
+            cur.unit_id,
+            needs_broader_endorsement(
+                cur.attendee_count,
+                cur.has_external_guests,
+                cur.is_after_hours,
+                cur.start_at,
+                cur.end_at,
+            ),
+        ),
+        "pending_approval" => PolicyEngine::can_approve_booking(
+            &auth.actor,
+            cur.requester_id,
+            cur.endorsed_by,
+            cur.requires_endorsement,
+            cur.building_id,
+            parse_building_tier(&cur.building_tier),
+            cur.has_building_manager,
+            cur.lab_id,
+            cur.unit_id,
+        ),
+        _ => {
+            return Err(ApiError::conflict(
+                "invalid_state_transition",
+                "Chỉ có thể từ chối các yêu cầu đang chờ duyệt.",
+            ));
+        }
+    };
+    if authorization.is_err() {
         return Err(ApiError::forbidden(
             "forbidden",
             "Bạn không có thẩm quyền từ chối yêu cầu đặt phòng này.",
@@ -1243,13 +1392,44 @@ pub struct CheckinPayload {
     pub qr_token: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct CheckinReceipt {
+    id: Uuid,
+    room_code: String,
+    status: &'static str,
+    checked_in_at: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum CheckinResponse {
+    Booking(Box<BookingDto>),
+    Receipt(CheckinReceipt),
+}
+
+fn can_check_in(
+    auth: &AuthenticatedUser,
+    requester_id: Uuid,
+    building_id: Uuid,
+    is_library: bool,
+) -> bool {
+    requester_id == auth.user_id
+        || (is_library && auth.actor.has_role(HustRole::LibraryManager))
+        || auth
+            .actor
+            .has_building_role(HustRole::SecurityGuard, building_id)
+        || auth
+            .actor
+            .has_building_role(HustRole::BuildingManager, building_id)
+}
+
 /// `POST /api/v1/bookings/{id}/checkin`
 pub async fn checkin_booking(
     State(state): State<AppState>,
     auth: AuthenticatedUser,
     Path(id): Path<Uuid>,
     body: Option<Json<CheckinPayload>>,
-) -> Result<Json<BookingDto>, ApiError> {
+) -> Result<Json<CheckinResponse>, ApiError> {
     let rls_ctx = auth.rls_context();
     let mut tx = begin_rls_tx(&state.pool, &rls_ctx).await?;
 
@@ -1262,28 +1442,35 @@ pub async fn checkin_booking(
     #[derive(sqlx::FromRow)]
     struct Row {
         requester_id: Uuid,
-        building_id: Uuid,
+        room_id: Uuid,
         status: String,
         checkin_qr_token: Option<String>,
     }
     let cur: Row = sqlx::query_as(
-        "SELECT br.requester_id, r.building_id, br.status::text AS status, br.checkin_qr_token \
-         FROM public.booking_requests br \
-         JOIN public.rooms r ON r.id = br.room_id \
-         WHERE br.id = $1 FOR UPDATE OF br",
+        "SELECT requester_id, room_id, status::text AS status, checkin_qr_token \
+         FROM public.booking_requests WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| ApiError::not_found("Không tìm thấy lịch đặt phòng để check-in"))?;
 
-    let allowed = cur.requester_id == auth.user_id
-        || auth.actor.has_role(HustRole::LibraryManager)
-        || auth.actor.has_role(HustRole::SecurityGuard)
-        || auth
-            .actor
-            .has_building_role(HustRole::BuildingManager, cur.building_id);
-    if !allowed {
+    // Lock the current allocation so a relocation cannot change the scope during check-in.
+    let allocated_room_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT room_id FROM public.room_allocations \
+         WHERE booking_request_id = $1 AND status IN ('active', 'checked_in') FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (building_id, room_code, is_library): (Uuid, String, bool) = sqlx::query_as(
+        "SELECT r.building_id, r.code, b.governance_tier = 'library_complex' \
+         FROM public.rooms r JOIN public.buildings b ON b.id = r.building_id WHERE r.id = $1",
+    )
+    .bind(allocated_room_id.unwrap_or(cur.room_id))
+    .fetch_one(&mut *tx)
+    .await?;
+    if !can_check_in(&auth, cur.requester_id, building_id, is_library) {
         return Err(ApiError::forbidden(
             "forbidden",
             "Chỉ người đặt phòng, quản lý thư viện/tòa nhà hoặc bảo vệ mới có thể check-in.",
@@ -1309,14 +1496,14 @@ pub async fn checkin_booking(
     }
 
     let now = OffsetDateTime::now_utc();
-    sqlx::query(
+    let checked_in_at: OffsetDateTime = sqlx::query_scalar(
         "UPDATE public.booking_requests \
          SET status = 'checked_in', checked_in_at = COALESCE(checked_in_at, $2), updated_at = $2 \
-         WHERE id = $1",
+         WHERE id = $1 RETURNING checked_in_at",
     )
     .bind(id)
     .bind(now)
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
 
     sqlx::query(
@@ -1329,12 +1516,10 @@ pub async fn checkin_booking(
     .execute(&mut *tx)
     .await?;
 
-    let worker_ctx = RlsContext::system_worker();
-    let restore = if is_guard { &worker_ctx } else { &rls_ctx };
     append_audit_in_tx(
         &mut tx,
         &state.audit_signer,
-        restore,
+        &rls_ctx,
         Some(auth.user_id),
         auth.primary_role.as_str(),
         "booking.checked_in",
@@ -1342,11 +1527,62 @@ pub async fn checkin_booking(
         Some(id),
         AuditOutcome::Success,
         Some(auth.client_meta.ip_hash),
-        json!({ "checked_in_at": format_rfc3339(now) }),
+        json!({ "checked_in_at": format_rfc3339(checked_in_at) }),
     )
     .await?;
 
-    let dto = fetch_booking_dto_in_tx(&mut tx, id, &auth).await?;
+    // The temporary worker context permits the update, not disclosure of private fields.
+    let readable = sqlx::query_as::<_, BookingFullRow>(BOOKING_BY_ID_SQL)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let response = match readable {
+        Some(row) => {
+            let mut booking = map_booking_row(row, &auth);
+            booking.room_code = room_code;
+            CheckinResponse::Booking(Box::new(booking))
+        }
+        None => CheckinResponse::Receipt(CheckinReceipt {
+            id,
+            room_code,
+            status: "checked_in",
+            checked_in_at: format_rfc3339(checked_in_at),
+        }),
+    };
     tx.commit().await?;
-    Ok(Json(dto))
+    Ok(Json(response))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use time::macros::datetime;
+
+    #[test]
+    fn local_booking_hours_follow_the_whole_interval() {
+        let start = datetime!(2026-12-11 16:00 +07:00);
+        assert!(!is_booking_after_hours(
+            start,
+            datetime!(2026-12-11 18:00 +07:00)
+        ));
+        assert!(is_booking_after_hours(
+            start,
+            datetime!(2026-12-12 00:00 +07:00)
+        ));
+        let saturday = datetime!(2026-12-12 10:00 +07:00);
+        assert!(is_booking_after_hours(
+            saturday,
+            saturday + Duration::hours(1)
+        ));
+    }
+
+    #[test]
+    fn group_study_weeks_start_at_monday_midnight_in_ict() {
+        let sunday = datetime!(2026-12-13 23:59 +07:00);
+        let monday = datetime!(2026-12-14 00:00 +07:00);
+        let (opens, closes) = quota_week(sunday.to_offset(time::UtcOffset::UTC));
+        assert_eq!(opens, datetime!(2026-12-07 00:00 +07:00));
+        assert_eq!(closes, monday);
+        assert_eq!(quota_week(monday).0, closes);
+    }
 }

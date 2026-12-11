@@ -21,7 +21,7 @@ flowchart LR
         Auth["Session & Live RBAC Resolver (Argon2id + GCRA)"]
         Dom["Pure Domain Core (bk-domain): PolicyEngine, Recommender, LabVaultCipher, AuditChainSigner, TimeSlots"]
         Xlsx["Pure-Rust ZIP/OOXML TKB Parser (xlsx.rs)"]
-        SSE["Authenticated SSE Fan-Out (EventBus)"]
+        SSE["Authenticated SSE Session Refresh"]
     end
 
     subgraph DB["Tier 3 — PostgreSQL 18.7 (NOBYPASSRLS bkspace_app)"]
@@ -39,7 +39,7 @@ flowchart LR
     Dom -->|"Transaction-local set_config(app.user_id, app.user_role)"| RLS
     Xlsx -->|"Atomic single-term transaction"| GiST
     RLS --- GiST --- Vault
-    Vault --> Notify -->|"PgListener LISTEN bkspace_events"| SSE
+    SSE -->|"Revalidate active session"| DB
 ```
 
 ### Runtime Topology
@@ -80,11 +80,11 @@ To guarantee ACID consistency without deadlocks across concurrent booking approv
 | Namespace `2` | `pg_advisory_xact_lock(2, 0)` | Serializes append-only `public.audit_log` chain head reads and inserts inside `append_audit_in_tx`. |
 | Namespace `3` | `pg_advisory_xact_lock(3, lab.lock_key)` | Serializes lab credential rotations (`rotate_lab_credential_in_tx`) per lab so only one active primary PIN exists. |
 
-### Real-Time `LISTEN`/`NOTIFY` -> SSE Pipeline
+### Authenticated SSE refresh
 
-1. `AFTER INSERT OR UPDATE` triggers (`notify_bkspace_event()` in `migrations/0006` and `0007`) emit lightweight JSON payloads (`table`, `op`, `id`, `status`, `room_id`, `building_id`, `lab_id`, `ts`) — never secrets or PII — on channel `bkspace_events` for: `booking_requests`, `room_allocations`, `facility_incidents`, `lab_door_credentials`, `lab_exception_requests`, `security_door_checks`, `user_role_assignments`, and `system_active_term`.
-2. Background task `run_pg_listener_loop()` (`crates/bk-server/src/realtime.rs`) maintains a resilient `PgListener` with exponential backoff (`250 ms` to `10 s`) and forwards events to an in-process Tokio `broadcast` channel (`capacity = 512`).
-3. Authenticated SSE clients on `GET /api/v1/events/stream` (`crates/bk-server/src/handlers/sse.rs`) are capped at `8` concurrent connections per user (`SseConnectionTracker`), receive `20 s` `: ping` keep-alives, honor `Last-Event-ID` deduplication, receive a `RESYNC` event on broadcast lag, and are immediately terminated with a `revoked` event upon session logout (`RevocationSignal::Session`).
+The server caps streams at eight per user. Every 20 seconds each stream revalidates its session and sends a generic `RESYNC` signal. The browser refreshes active queries through their normal authorization checks. The signal contains no record identifiers, status fields, or indication of whether a restricted row changed.
+
+A stream ends at session expiry, when the session becomes inactive, or at server shutdown. Same-process logout signals close the associated stream immediately. Other session revocations are observed on the next session check.
 
 ---
 
@@ -109,7 +109,7 @@ flowchart TD
 - **Zero-Unsafe Pure-Rust OOXML Parser:** Reads Central Directory + Raw Deflate entries (`flate2`) without native C libraries or `unsafe` code. Enforces hard ZIP-bomb limits (`MAX_ZIP_ENTRIES = 512`, `MAX_XML_BYTES = 64 MiB`, `MAX_COLUMNS = 128`).
 - **Schema & Single-Term Validation:** Scans the first 15 rows for all 13 mandatory HUST timetable headers (`Kỳ`, `Trường_Viện_Khoa`, `Mã_lớp`, `Mã_HP`, `Tên_HP`, `Thứ`, `Thời_gian`, `Kíp`, `Tuần`, `Phòng`, `SLĐK`, `SL_Max`, `Trạng_thái`). Rejects workbooks containing more than one distinct `term_code` (`422 invalid_xlsx_schema`) or zero active rows.
 - **Normalization:** Filters out cancelled classes (`Huỷ lớp` / `Hủy lớp`), maps legacy unit abbreviations (`TCK -> SME`, `TDDT -> SEEE`, `TCNTT -> SoICT`, etc.), normalizes building prefixes (`TVTQB -> TQB`, `GĐ-B1 -> B1`, `NhaT -> T`), fixes dot-typo alternating week ranges (`11.13 -> [11, 13]`), and classifies evening slots (`>= 17:30`) into shift `Tối`.
-- **Atomic Replacement & Capacity Sync:** Inside one PostgreSQL transaction (`RlsContext::system_worker()`), upgrades any matched room whose peak enrollment exceeds current capacity (`round_up_capacity`: floor `40` for labs, `60` for classrooms; rounded up to multiples of `10` up to `100`, or `20` above `100`), atomically replaces `public.tkb_schedules` in 1,000-row `UNNEST` batches, upserts `public.system_active_term`, appends a signed `timetable.imported` audit record, and emits an SSE notification.
+- **Atomic Replacement & Capacity Sync:** Inside one PostgreSQL transaction (`RlsContext::system_worker()`), upgrades any matched room whose peak enrollment exceeds current capacity (`round_up_capacity`: floor `40` for labs, `60` for classrooms; rounded up to multiples of `10` up to `100`, or `20` above `100`), atomically replaces `public.tkb_schedules` in 1,000-row `UNNEST` batches, upserts `public.system_active_term`, appends a signed `timetable.imported` audit record, and becomes visible to clients on the next refresh.
 - **Public Metadata Probe:** `GET /api/v1/system/active-term` exposes the active `term_code`, `source_filename`, `row_count`, and `updated_at` pre-login so the SPA header reflects the exact imported semester.
 
 ---

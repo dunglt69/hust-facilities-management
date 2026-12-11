@@ -19,6 +19,8 @@ use crate::middleware::AuthenticatedUser;
 use crate::state::AppState;
 use crate::xlsx::{XlsxError, parse_timetable_xlsx};
 
+pub(crate) const TIMETABLE_LOCK_NAMESPACE: i32 = 4;
+
 #[derive(Debug, Serialize)]
 pub struct ActiveTermResponse {
     pub term_code: String,
@@ -241,6 +243,10 @@ pub async fn import_timetable(
 
     let worker_ctx = RlsContext::system_worker();
     let mut tx = begin_rls_tx(&state.pool, &worker_ctx).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1, 0)")
+        .bind(TIMETABLE_LOCK_NAMESPACE)
+        .execute(&mut *tx)
+        .await?;
 
     // Resolve lookup maps for units, buildings, and rooms
     let unit_rows: Vec<(Uuid, String, Option<String>)> =

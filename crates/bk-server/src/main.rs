@@ -12,12 +12,11 @@ use bk_server::auth::BoundedArgon2Hasher;
 use bk_server::build_router;
 use bk_server::config::AppConfig;
 use bk_server::db::{connect_pool, verify_rls_role};
-use bk_server::realtime::{EventBus, run_pg_listener_loop};
+use bk_server::realtime::EventBus;
 use bk_server::seed::run_seed;
 use bk_server::state::AppState;
 use serde_json::Value;
 use tokio::net::TcpListener;
-use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -71,15 +70,7 @@ async fn main() -> Result<()> {
         }
     };
 
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-    // Spawn PostgreSQL LISTEN bkspace_events relay
-    let listener_pool = pool.clone();
-    let listener_bus = event_bus.clone();
-    let listener_handle = tokio::spawn(async move {
-        run_pg_listener_loop(listener_pool, listener_bus, shutdown_rx).await;
-    });
-
+    let shutdown_events = event_bus.clone();
     let bind_addr = config.bind_addr.clone();
     let state = AppState::new(
         pool,
@@ -105,12 +96,11 @@ async fn main() -> Result<()> {
     .with_graceful_shutdown(async move {
         let _ = tokio::signal::ctrl_c().await;
         tracing::info!("Shutdown signal received; draining connections");
-        let _ = shutdown_tx.send(true);
+        shutdown_events.shutdown();
     })
     .await
     .context("Axum server error")?;
 
-    let _ = listener_handle.await;
     Ok(())
 }
 

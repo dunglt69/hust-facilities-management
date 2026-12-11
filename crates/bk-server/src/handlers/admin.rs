@@ -170,6 +170,28 @@ pub async fn record_security_door_check(
             .await?
             .ok_or_else(|| ApiError::not_found("Không tìm thấy phòng học"))?;
 
+    if !PolicyEngine::can_view_door_roster(&auth.actor, Some(building_id)) {
+        return Err(ApiError::forbidden(
+            "forbidden",
+            "Bạn không có quyền ghi nhận kiểm tra cửa cho tòa nhà này.",
+        ));
+    }
+
+    if let Some(allocation_id) = payload.allocation_id {
+        let room: Option<Uuid> = sqlx::query_scalar(
+            "SELECT room_id FROM public.room_allocations WHERE id = $1 FOR UPDATE",
+        )
+        .bind(allocation_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if room != Some(payload.room_id) {
+            return Err(ApiError::bad_request(
+                "validation_failed",
+                "Lịch đặt phòng không thuộc phòng đang được kiểm tra.",
+            ));
+        }
+    }
+
     let now = OffsetDateTime::now_utc();
     let check_id: Uuid = sqlx::query_scalar(
         "INSERT INTO public.security_door_checks \
@@ -374,6 +396,21 @@ pub async fn assign_admin_role(
 
     let rls_ctx = auth.rls_context();
     let mut tx = begin_rls_tx(&state.pool, &rls_ctx).await?;
+
+    if matches!(role_enum, HustRole::LabManager | HustRole::TaLabAssistant)
+        && !auth.actor.has_role(HustRole::SystemAdmin)
+    {
+        let in_scope: bool = sqlx::query_scalar("SELECT public.can_manage_lab_role($1)")
+            .bind(payload.lab_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if !in_scope {
+            return Err(ApiError::forbidden(
+                "forbidden",
+                "Bạn chỉ có quyền cấp vai trò Lab trong đơn vị mình quản lý.",
+            ));
+        }
+    }
 
     // Resolve target user by user_id or user_email
     let target_user: (Uuid, String, String) = if let Some(uid) = payload.user_id {

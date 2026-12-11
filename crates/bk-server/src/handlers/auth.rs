@@ -58,7 +58,7 @@ pub async fn login(
     Json(req): Json<LoginRequest>,
 ) -> Result<Response, ApiError> {
     let email_norm = req.email.trim().to_ascii_lowercase();
-    if email_norm.is_empty() || req.password.is_empty() {
+    if email_norm.is_empty() || email_norm.len() > 254 || req.password.is_empty() {
         return Err(ApiError::bad_request(
             "validation_failed",
             "Vui lòng nhập đầy đủ email và mật khẩu.",
@@ -69,7 +69,12 @@ pub async fn login(
         .as_ref()
         .map(|m| m.0.client_ip.as_str())
         .unwrap_or("127.0.0.1");
-    let decision = state.login_limiter.check(&format!("{ip_key}:{email_norm}"));
+    let peer_decision = state.login_peer_limiter.check(ip_key);
+    let decision = if peer_decision.allowed {
+        state.login_limiter.check(&format!("{ip_key}:{email_norm}"))
+    } else {
+        peer_decision
+    };
     if !decision.allowed {
         return Err(ApiError::rate_limited(
             "Quá nhiều lần đăng nhập liên tiếp. Vui lòng thử lại sau.",

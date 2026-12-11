@@ -38,7 +38,13 @@ impl GcraRateLimiter {
     #[must_use]
     pub fn check(&self, key: &str) -> GcraDecision {
         let now_ms = u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let cell = self.get_or_create_cell(key);
+        let Some(cell) = self.get_or_create_cell(key, now_ms) else {
+            return GcraDecision {
+                allowed: false,
+                retry_after_secs: self.emission_interval_ms.div_ceil(1000),
+                remaining: 0,
+            };
+        };
 
         let mut tat = cell.load(Ordering::Relaxed);
         loop {
@@ -69,32 +75,47 @@ impl GcraRateLimiter {
         }
     }
 
-    fn get_or_create_cell(&self, key: &str) -> Arc<AtomicU64> {
-        if let Ok(guard) = self.entries.read()
-            && let Some(cell) = guard.get(key)
-        {
-            return cell.clone();
+    fn get_or_create_cell(&self, key: &str, now_ms: u64) -> Option<Arc<AtomicU64>> {
+        if let Some(cell) = self.entries.read().ok()?.get(key) {
+            return Some(cell.clone());
         }
-        if let Ok(mut guard) = self.entries.write() {
-            if guard.len() >= self.max_keys {
-                let now_ms = u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
-                guard.retain(|_, v| v.load(Ordering::Relaxed) > now_ms);
-                if guard.len() >= self.max_keys {
-                    guard.clear();
-                }
+        let mut entries = self.entries.write().ok()?;
+        if let Some(cell) = entries.get(key) {
+            return Some(cell.clone());
+        }
+        if entries.len() >= self.max_keys {
+            entries.retain(|_, cell| {
+                Arc::strong_count(cell) > 1 || cell.load(Ordering::Relaxed) > now_ms
+            });
+            if entries.len() >= self.max_keys {
+                return None;
             }
-            return guard
-                .entry(key.to_owned())
-                .or_insert_with(|| Arc::new(AtomicU64::new(0)))
-                .clone();
         }
-        Arc::new(AtomicU64::new(0))
+        let cell = Arc::new(AtomicU64::new(0));
+        entries.insert(key.to_owned(), cell.clone());
+        Some(cell)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_cells_free_space_without_displacing_active_cells() {
+        let limiter = GcraRateLimiter::new(1_000, 1, 256);
+        let occupied = limiter.get_or_create_cell("active", 0).unwrap();
+        occupied.store(100, Ordering::Relaxed);
+        for key in 0..255 {
+            limiter.get_or_create_cell(&key.to_string(), 0).unwrap();
+        }
+
+        let new_cell = limiter.get_or_create_cell("new", 0).unwrap();
+        let same_cell = limiter.get_or_create_cell("active", 0).unwrap();
+        assert!(Arc::ptr_eq(&occupied, &same_cell));
+        assert_eq!(same_cell.load(Ordering::Relaxed), 100);
+        assert_eq!(new_cell.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn lab_reveal_gcra_allows_three_and_limits_fourth() {

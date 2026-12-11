@@ -56,8 +56,8 @@ Full-stack campus room availability, 3D geospatial directory, multi-workflow boo
 
 ## Security & Formal Assurance
 
-- **Authentication & Rate Limiting:** Bounded Argon2id (`m=19456 KiB, t=2, p=1`) with constant-time dummy verification on unknown emails and lock-free GCRA throttling (`10 attempts/min` per IP + email).
-- **Session & CSRF Hardening:** Opaque 256-bit `HttpOnly; SameSite=Strict` session cookies (`SHA-256` hashed in PostgreSQL; instant DB + SSE revocation on logout), layered `Sec-Fetch-Site` + `Origin` allowlist + session-bound HMAC-SHA256 `X-CSRF-Token`, and strict CSP (`default-src 'self'; object-src 'none'; frame-ancestors 'none'`).
+- **Authentication & Rate Limiting:** Bounded Argon2id (`m=19456 KiB, t=2, p=1`) with constant-time dummy verification on unknown emails and bounded GCRA throttling (`10 attempts/min` per IP and email, plus an aggregate peer limit).
+- **Session & CSRF Hardening:** Opaque 256-bit `HttpOnly; SameSite=Strict` session cookies (`SHA-256` hashed in PostgreSQL; immediate session revocation on logout and SSE expiry enforcement), layered `Sec-Fetch-Site` + `Origin` allowlist + session-bound HMAC-SHA256 `X-CSRF-Token`, and strict CSP (`default-src 'self'; object-src 'none'; frame-ancestors 'none'`).
 - **Database Isolation & Concurrency:** Runtime role `bkspace_app` is strictly `NOSUPERUSER NOBYPASSRLS` (verified at startup), `FORCE ROW LEVEL SECURITY` covers all `7` sensitive tables, and `btree_gist` exclusion constraints (`23P01`) prevent concurrent double-booking under sorted advisory locks.
 - **2-Layer AES-256-GCM Lab PIN Vault:** Per-credential CSPRNG `DEK` wrapped by rotated `KEK`s with canonical per-lab AAD (`lab_id | cred_id | kek_id`), `zeroize` memory scrubbing, `3 / 15 min` reveal throttling, and automatic PIN rotation upon roster revocation.
 - **Tamper-Evident Audit Chain:** Append-only `public.audit_log` protected by `REVOKE` + `42501` trigger and keyed HMAC-SHA256 hash chaining verified in constant time via `GET /api/v1/audit/verify`.
@@ -131,7 +131,7 @@ On Windows PowerShell you can also run `.\scripts\run-dev.ps1` (and `.\scripts\d
 
 ## Documentation Index
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 3-tier system architecture, minimal client trust model, single-term `.xlsx` sync pipeline, 4-tier incident routing, and SSE event bus.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 3-tier system architecture, minimal client trust model, single-term `.xlsx` sync pipeline, 4-tier incident routing, and authenticated SSE refresh.
 - [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) — Threat model, Argon2id authentication, cookie/CSRF defenses, PostgreSQL `FORCE RLS`, 2-layer AES-256-GCM Lab PIN vault, SoD invariants, HMAC-SHA256 audit chain, and Lean 4 formal proofs.
 - [docs/ALGORITHMS.md](docs/ALGORITHMS.md) — Mathematical formulations for the HUST walking-time model, binary interval availability engine, and 5-axis Pareto-Skyline + CRITIC + Augmented Chebyshev room recommender.
 - [docs/DATABASE_SCHEMA.md](docs/DATABASE_SCHEMA.md) — PostgreSQL 18.7 schema, enums, integrity constraints, `btree_gist` exclusion, `FORCE RLS` matrix, and PIN-free security view.

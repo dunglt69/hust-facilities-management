@@ -60,16 +60,19 @@ export function QuickIncidentModal({
       void queryClient.invalidateQueries({ queryKey: ['availability'] });
       void queryClient.invalidateQueries({ queryKey: ['buildings'] });
       void queryClient.invalidateQueries({ queryKey: ['campus-geojson'] });
-      pushToast(
-        'success',
-        res.merged_duplicate
+      const incident = res.incident;
+      const message = incident
+        ? res.merged_duplicate
           ? locale === 'vi'
-            ? `Đã gộp vào phiếu ${res.incident.ticket_code ?? ''} (${res.incident.duplicate_count} lượt báo)`
-            : `Merged into ticket ${res.incident.ticket_code ?? ''} (${res.incident.duplicate_count} reports)`
+            ? `Đã gộp vào phiếu ${incident.ticket_code} (${incident.duplicate_count} lượt báo)`
+            : `Merged into ticket ${incident.ticket_code} (${incident.duplicate_count} reports)`
           : locale === 'vi'
-            ? `Đã gửi phiếu ${res.incident.ticket_code ?? ''} tại ${res.incident.room_code}`
-            : `Submitted ticket ${res.incident.ticket_code ?? ''} for ${res.incident.room_code}`
-      );
+            ? `Đã gửi phiếu ${incident.ticket_code} tại ${incident.room_code}`
+            : `Submitted ticket ${incident.ticket_code} for ${incident.room_code}`
+        : locale === 'vi'
+          ? 'Đã tiếp nhận báo cáo.'
+          : 'Your report was received.';
+      pushToast('success', message);
       onClose();
     },
     onError: (err) => {

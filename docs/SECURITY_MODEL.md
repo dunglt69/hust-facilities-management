@@ -8,7 +8,7 @@ This document specifies the threat model, defense-in-depth controls, cryptograph
 
 | Threat Class | Adversary Capability | Primary Defenses |
 | :--- | :--- | :--- |
-| **Credential Stuffing & Enumeration** | Automated login probing against `/api/v1/auth/login` | Bounded Argon2id (`m=19456 KiB, t=2, p=1`), constant-time `DUMMY_PHC_HASH` verification, GCRA rate limiting (`10/min` per IP+email). |
+| **Credential Stuffing & Enumeration** | Automated login probing against `/api/v1/auth/login` | Bounded Argon2id (`m=19456 KiB, t=2, p=1`), constant-time `DUMMY_PHC_HASH` verification, bounded GCRA rate limiting (`10/min` per peer and email plus `120/min` per peer). |
 | **Session Hijacking & XSS Token Theft** | Malicious scripts or network interception attempting to steal session tokens | `bkspace_sid` opaque 256-bit token in `HttpOnly; SameSite=Strict` (+ `Secure` over HTTPS) cookie; DB stores only `SHA-256(token)`; strict CSP; instant logout revocation across DB & SSE. |
 | **Cross-Site Request Forgery (CSRF)** | Third-party page submitting authenticated state-changing requests | Layered `Sec-Fetch-Site` check + `Origin` allowlist + session-bound HMAC-SHA256 `X-CSRF-Token` verified in constant time. |
 | **Horizontal / Vertical Privilege Escalation** | Tampered client UI, forged role claims, or direct API calls | Live DB resolution from `user_role_assignments` per request; `PolicyEngine` checks; PostgreSQL `FORCE ROW LEVEL SECURITY` (`NOBYPASSRLS` `bkspace_app`). |

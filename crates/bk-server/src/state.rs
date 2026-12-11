@@ -64,6 +64,8 @@ pub struct AppState {
     pub sse_tracker: SseConnectionTracker,
     /// GCRA rate limiter for `POST /api/v1/labs/{id}/credentials/reveal`: 3 reveals / 15 min per `(user, lab)`.
     pub lab_reveal_limiter: GcraRateLimiter,
+    /// Per-peer login budget, shared across submitted email addresses.
+    pub login_peer_limiter: GcraRateLimiter,
     /// GCRA rate limiter for `POST /api/v1/auth/login`: 10 attempts / min per IP/email.
     pub login_limiter: GcraRateLimiter,
     /// Cached base HUST campus GeoJSON (`data/hust_campus_map.geojson`).
@@ -94,6 +96,7 @@ impl AppState {
             event_bus,
             sse_tracker: SseConnectionTracker::default(),
             lab_reveal_limiter,
+            login_peer_limiter: GcraRateLimiter::new(500, 60, 16_384),
             login_limiter,
             base_campus_geojson: Arc::new(base_campus_geojson),
         }

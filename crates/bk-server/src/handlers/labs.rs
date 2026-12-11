@@ -128,7 +128,7 @@ pub async fn list_labs(
                 cred.kek_id AS cred_kek_id, \
                 (SELECT COUNT(*)::bigint FROM public.lab_access_roster lar \
                  WHERE lar.lab_id = l.id AND lar.revoked_at IS NULL \
-                   AND (lar.valid_until IS NULL OR lar.valid_until > $5)) AS roster_count, \
+                   AND public.lab_access_source(l.id, lar.user_id, $5) IS NOT NULL) AS roster_count, \
                 (SELECT COUNT(*)::bigint FROM public.lab_exception_requests lex \
                  WHERE lex.lab_id = l.id AND lex.status IN ('pending_sponsor', 'pending_lab_manager')) AS pending_exceptions_count \
          FROM public.labs l \
@@ -157,10 +157,10 @@ pub async fn list_labs(
 
     let mut my_roster: HashMap<Uuid, String> = HashMap::new();
     let roster_rows: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT lab_id, access_source \
-         FROM public.lab_access_roster \
-         WHERE user_id = $1 AND revoked_at IS NULL \
-           AND valid_from <= $2 AND (valid_until IS NULL OR valid_until > $2)",
+        "SELECT lar.lab_id, access.source \
+         FROM public.lab_access_roster lar \
+         CROSS JOIN LATERAL (SELECT public.lab_access_source(lar.lab_id, $1, $2) AS source) access \
+         WHERE lar.user_id = $1 AND lar.revoked_at IS NULL AND access.source IS NOT NULL",
     )
     .bind(auth.user_id)
     .bind(now)
@@ -352,6 +352,7 @@ pub async fn add_lab_roster(
 
     let rls_ctx = auth.rls_context();
     let mut tx = begin_rls_tx(&state.pool, &rls_ctx).await?;
+    acquire_lab_advisory_lock(&mut tx, lab_id).await?;
 
     #[derive(sqlx::FromRow)]
     struct TargetUser {
@@ -395,7 +396,12 @@ pub async fn add_lab_roster(
 
     let access_source = match payload.access_source.as_deref() {
         Some("course_enrollment") => "course_enrollment",
-        Some("approved_exception") => "approved_exception",
+        Some("approved_exception") => {
+            return Err(ApiError::unprocessable(
+                "validation_failed",
+                "Hãy duyệt đơn ngoại lệ để cấp quyền theo khung giờ.",
+            ));
+        }
         Some("lab_staff") => "lab_staff",
         _ => "research_member",
     };
@@ -491,6 +497,7 @@ pub async fn patch_lab_roster(
 
     let rls_ctx = auth.rls_context();
     let mut tx = begin_rls_tx(&state.pool, &rls_ctx).await?;
+    acquire_lab_advisory_lock(&mut tx, lab_id).await?;
     let now = OffsetDateTime::now_utc();
     let briefed_at = if payload.safety_briefed {
         Some(now)
@@ -666,6 +673,7 @@ pub async fn delete_lab_roster(
 
     let rls_ctx = auth.rls_context();
     let mut tx = begin_rls_tx(&state.pool, &rls_ctx).await?;
+    acquire_lab_advisory_lock(&mut tx, lab_id).await?;
     let now = OffsetDateTime::now_utc();
 
     let revoked_user_id: Option<Uuid> = sqlx::query_scalar(
@@ -683,6 +691,19 @@ pub async fn delete_lab_roster(
 
     let revoked_user_id = revoked_user_id
         .ok_or_else(|| ApiError::not_found("Không tìm thấy mục danh sách Lab đang hoạt động"))?;
+
+    // Revoke the derived exception windows in the same locked transaction.
+    set_rls_context(&mut tx, &RlsContext::system_worker()).await?;
+    sqlx::query(
+        "UPDATE public.lab_exception_requests SET status = 'cancelled', updated_at = $3
+         WHERE lab_id = $1 AND requester_id = $2 AND status = 'approved'",
+    )
+    .bind(lab_id)
+    .bind(revoked_user_id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    set_rls_context(&mut tx, &rls_ctx).await?;
 
     let auto_rotate: bool =
         sqlx::query_scalar("SELECT auto_rotate_on_revocation FROM public.labs WHERE id = $1")
@@ -912,17 +933,12 @@ pub async fn reveal_lab_pin(
     struct LabMeta {
         code: String,
         unit_id: Uuid,
-        pin_reveal_lead_minutes: i16,
-        pin_reveal_trail_minutes: i16,
     }
-    let lab: LabMeta = sqlx::query_as(
-        "SELECT code, unit_id, pin_reveal_lead_minutes, pin_reveal_trail_minutes \
-         FROM public.labs WHERE id = $1",
-    )
-    .bind(lab_id)
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(|| ApiError::not_found("Không tìm thấy phòng Lab"))?;
+    let lab: LabMeta = sqlx::query_as("SELECT code, unit_id FROM public.labs WHERE id = $1")
+        .bind(lab_id)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Không tìm thấy phòng Lab"))?;
 
     // 1. Hard role denials: security_guard, system_admin & unrostered building_manager NEVER see lab PINs
     if auth.actor.has_role(HustRole::SecurityGuard)
@@ -992,84 +1008,43 @@ pub async fn reveal_lab_pin(
         ));
     }
 
-    let now = OffsetDateTime::now_utc();
     let rls_ctx = auth.rls_context();
     let mut tx = begin_rls_tx(&state.pool, &rls_ctx).await?;
+    acquire_lab_advisory_lock(&mut tx, lab_id).await?;
 
+    let now = OffsetDateTime::now_utc();
     let (has_active_roster, inside_window) = if is_lab_staff {
         (true, true)
     } else {
-        #[derive(sqlx::FromRow)]
-        struct RosterRow {
-            access_source: String,
-            valid_from: OffsetDateTime,
-            valid_until: Option<OffsetDateTime>,
-            revoked_at: Option<OffsetDateTime>,
-        }
-        let entries: Vec<RosterRow> = sqlx::query_as(
-            "SELECT access_source, valid_from, valid_until, revoked_at \
-             FROM public.lab_access_roster \
-             WHERE lab_id = $1 AND user_id = $2 \
-             ORDER BY (revoked_at IS NULL) DESC, created_at DESC LIMIT 2",
+        let row: (bool, bool, bool) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM public.lab_access_roster
+                            WHERE lab_id = $1 AND user_id = $2 AND revoked_at IS NULL),
+                    EXISTS (SELECT 1 FROM public.lab_access_roster
+                            WHERE lab_id = $1 AND user_id = $2 AND revoked_at IS NOT NULL),
+                    public.lab_access_source($1, $2, $3, TRUE) IS NOT NULL",
         )
         .bind(lab_id)
         .bind(auth.user_id)
-        .fetch_all(&mut *tx)
+        .bind(now)
+        .fetch_one(&mut *tx)
         .await?;
-
-        let lead = Duration::minutes(i64::from(lab.pin_reveal_lead_minutes));
-        let trail = Duration::minutes(i64::from(lab.pin_reveal_trail_minutes));
-
-        if let Some(active) = entries.iter().find(|e| e.revoked_at.is_none()) {
-            let in_win = if active.access_source == "approved_exception" {
-                let start_ok = now >= active.valid_from - lead;
-                let end_ok = active.valid_until.is_none_or(|vu| now <= vu + trail);
-                start_ok && end_ok
-            } else {
-                now >= active.valid_from && active.valid_until.is_none_or(|vu| now < vu)
-            };
-            (true, in_win)
-        } else {
-            let exc: Option<(OffsetDateTime, OffsetDateTime)> = sqlx::query_as(
-                "SELECT lower(time_range), upper(time_range) \
-                 FROM public.lab_exception_requests \
-                 WHERE lab_id = $1 AND requester_id = $2 AND status = 'approved' \
-                 ORDER BY created_at DESC LIMIT 1",
-            )
-            .bind(lab_id)
-            .bind(auth.user_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-
-            if let Some((s, e)) = exc {
-                let in_win = now >= s - lead && now <= e + trail;
-                (true, in_win)
-            } else {
-                let was_revoked = entries.iter().any(|e| e.revoked_at.is_some());
-                drop(tx);
-                let outcome = if was_revoked {
-                    "denied_revoked"
-                } else {
-                    "denied_no_roster"
-                };
-                let _ = log_reveal_denial(
-                    &state,
-                    &auth,
-                    lab_id,
-                    outcome,
-                    "User has no active roster or approved exception for this lab",
+        if !row.0 {
+            drop(tx);
+            let (outcome, message) = if row.1 {
+                (
+                    "denied_revoked",
+                    "Quyền truy cập phòng Lab của bạn đã bị thu hồi.",
                 )
-                .await;
-                return Err(ApiError::forbidden(
-                    "forbidden",
-                    if was_revoked {
-                        "Quyền truy cập phòng Lab của bạn đã bị thu hồi."
-                    } else {
-                        "Bạn không nằm trong danh sách được cấp quyền vào phòng Lab này."
-                    },
-                ));
-            }
+            } else {
+                (
+                    "denied_no_roster",
+                    "Bạn không nằm trong danh sách được cấp quyền vào phòng Lab này.",
+                )
+            };
+            let _ = log_reveal_denial(&state, &auth, lab_id, outcome, message).await;
+            return Err(ApiError::forbidden("forbidden", message));
         }
+        (row.0, row.2)
     };
 
     if !is_lab_staff && !inside_window {
@@ -1517,6 +1492,14 @@ pub async fn decide_lab_exception(
     let rls_ctx = auth.rls_context();
     let mut tx = begin_rls_tx(&state.pool, &rls_ctx).await?;
 
+    let lab_id: Uuid =
+        sqlx::query_scalar("SELECT lab_id FROM public.lab_exception_requests WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| ApiError::not_found("Không tìm thấy đơn ngoại lệ phòng Lab"))?;
+    acquire_lab_advisory_lock(&mut tx, lab_id).await?;
+
     #[derive(sqlx::FromRow)]
     struct ExcRow {
         lab_id: Uuid,
@@ -1576,48 +1559,23 @@ pub async fn decide_lab_exception(
     .execute(&mut *tx)
     .await?;
 
-    // On approval: upsert an active `lab_access_roster` entry immediately (no safety-briefing gate)
+    // One roster entry anchors revocation. Approved exceptions retain independent windows.
     if approve {
-        let existing: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM public.lab_access_roster \
-             WHERE lab_id = $1 AND user_id = $2 AND revoked_at IS NULL",
+        sqlx::query(
+            "INSERT INTO public.lab_access_roster
+             (lab_id, user_id, access_source, safety_briefed, safety_briefed_at,
+              valid_from, valid_until, granted_by)
+             VALUES ($1, $2, 'approved_exception', TRUE, $3, $4, $5, $6)
+             ON CONFLICT (lab_id, user_id) WHERE revoked_at IS NULL DO NOTHING",
         )
         .bind(exc.lab_id)
         .bind(exc.requester_id)
-        .fetch_optional(&mut *tx)
+        .bind(now)
+        .bind(exc.start_at)
+        .bind(exc.end_at)
+        .bind(auth.user_id)
+        .execute(&mut *tx)
         .await?;
-
-        if let Some(eid) = existing {
-            sqlx::query(
-                "UPDATE public.lab_access_roster \
-                 SET valid_from = LEAST(valid_from, $2), \
-                     valid_until = GREATEST(COALESCE(valid_until, $3), $3), \
-                     safety_briefed = TRUE, \
-                     safety_briefed_at = COALESCE(safety_briefed_at, $4) \
-                 WHERE id = $1",
-            )
-            .bind(eid)
-            .bind(exc.start_at)
-            .bind(exc.end_at)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-        } else {
-            sqlx::query(
-                "INSERT INTO public.lab_access_roster \
-                 (lab_id, user_id, access_source, safety_briefed, safety_briefed_at, \
-                  valid_from, valid_until, granted_by) \
-                 VALUES ($1, $2, 'approved_exception', TRUE, $3, $4, $5, $6)",
-            )
-            .bind(exc.lab_id)
-            .bind(exc.requester_id)
-            .bind(now)
-            .bind(exc.start_at)
-            .bind(exc.end_at)
-            .bind(auth.user_id)
-            .execute(&mut *tx)
-            .await?;
-        }
     }
 
     append_audit_in_tx(

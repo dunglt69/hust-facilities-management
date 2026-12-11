@@ -161,6 +161,45 @@ async fn fetch_incident_in_tx(
     Ok(map_incident(row))
 }
 
+// The caller holds the room lock and has authorized an incident state change.
+async fn refresh_incident_room_status(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    caller: &RlsContext,
+    room_id: Uuid,
+    now: OffsetDateTime,
+) -> Result<(), ApiError> {
+    set_rls_context(tx, &RlsContext::system_worker()).await?;
+    sqlx::query(
+        "WITH impact AS (
+            SELECT COALESCE(bool_or(blocks_room), FALSE) AS blocked,
+                   COALESCE(bool_or(auto_degraded_room), FALSE) AS degraded
+            FROM public.facility_incidents
+            WHERE room_id = $1 AND room_impact_confirmed
+              AND status IN ('open', 'triaged', 'in_progress', 'escalated_csvc')
+        )
+        UPDATE public.rooms AS r
+        SET incident_base_status = CASE WHEN (i.blocked OR i.degraded) AND r.status <> 'closed'
+                THEN COALESCE(r.incident_base_status, r.status) END,
+            status = CASE
+                WHEN r.status = 'closed' THEN r.status
+                WHEN COALESCE(r.incident_base_status, r.status) = 'maintenance' OR i.blocked
+                    THEN 'maintenance'::public.room_status
+                WHEN COALESCE(r.incident_base_status, r.status) = 'degraded' OR i.degraded
+                    THEN 'degraded'::public.room_status
+                ELSE COALESCE(r.incident_base_status, r.status)
+            END,
+            updated_at = $2
+        FROM impact AS i
+        WHERE r.id = $1 AND (r.incident_base_status IS NOT NULL OR i.blocked OR i.degraded)",
+    )
+    .bind(room_id)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    set_rls_context(tx, caller).await?;
+    Ok(())
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ListIncidentsQuery {
     pub status: Option<String>,
@@ -247,7 +286,6 @@ pub async fn create_incident(
         building_tier: String,
         has_building_manager: bool,
         lab_id: Option<Uuid>,
-        status: String,
     }
 
     let reported_via_qr = payload
@@ -261,21 +299,20 @@ pub async fn create_incident(
         sqlx::query_as(
             "SELECT r.id, r.code, b.id AS building_id, b.code AS building_code, \
                     b.governance_tier::text AS building_tier, b.has_building_manager, \
-                    l.id AS lab_id, r.status::text AS status \
+                    l.id AS lab_id \
              FROM public.rooms r \
              JOIN public.buildings b ON b.id = r.building_id \
              LEFT JOIN public.labs l ON l.room_id = r.id \
-             WHERE r.qr_hmac_token = $1 OR UPPER(r.code) = UPPER($2)",
+             WHERE r.qr_hmac_token = $1",
         )
         .bind(qr.trim())
-        .bind(payload.room_code.as_deref().unwrap_or("").trim())
         .fetch_optional(&mut *tx)
         .await?
     } else if let Some(ref rc) = payload.room_code {
         sqlx::query_as(
             "SELECT r.id, r.code, b.id AS building_id, b.code AS building_code, \
                     b.governance_tier::text AS building_tier, b.has_building_manager, \
-                    l.id AS lab_id, r.status::text AS status \
+                    l.id AS lab_id \
              FROM public.rooms r \
              JOIN public.buildings b ON b.id = r.building_id \
              LEFT JOIN public.labs l ON l.room_id = r.id \
@@ -297,6 +334,7 @@ pub async fn create_incident(
         severity,
     );
 
+    acquire_room_advisory_locks(&mut tx, &[room.id]).await?;
     let now = OffsetDateTime::now_utc();
     let cutoff = now - Duration::hours(24);
 
@@ -329,7 +367,7 @@ pub async fn create_incident(
         append_audit_in_tx(
             &mut tx,
             &state.audit_signer,
-            &RlsContext::system_worker(),
+            &rls_ctx,
             Some(auth.user_id),
             auth.primary_role.as_str(),
             "incident.deduplicated",
@@ -341,7 +379,11 @@ pub async fn create_incident(
         )
         .await?;
 
-        let inc = fetch_incident_in_tx(&mut tx, dup_id).await?;
+        let inc = sqlx::query_as::<_, IncidentFullRow>(INCIDENT_BY_ID_SQL)
+            .bind(dup_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .map(map_incident);
         tx.commit().await?;
         return Ok((
             StatusCode::OK,
@@ -395,21 +437,21 @@ pub async fn create_incident(
     .fetch_one(&mut *tx)
     .await?;
 
-    // Auto-degrade or put room in maintenance when warranted
-    if route.blocks_room && room.status != "closed" {
+    // Operational room changes require an authorized triage decision.
+    if PolicyEngine::can_triage_incident(
+        &auth.actor,
+        room.building_id,
+        room.lab_id,
+        route.assigned_tier,
+        route.assigned_trade,
+    ) {
         sqlx::query(
-            "UPDATE public.rooms SET status = 'maintenance', updated_at = $2 WHERE id = $1",
+            "UPDATE public.facility_incidents SET room_impact_confirmed = TRUE WHERE id = $1",
         )
-        .bind(room.id)
-        .bind(now)
+        .bind(inc_id)
         .execute(&mut *tx)
         .await?;
-    } else if route.auto_degrade_room && room.status == "available" {
-        sqlx::query("UPDATE public.rooms SET status = 'degraded', updated_at = $2 WHERE id = $1")
-            .bind(room.id)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
+        refresh_incident_room_status(&mut tx, &rls_ctx, room.id, now).await?;
     }
 
     append_audit_in_tx(
@@ -471,6 +513,14 @@ pub async fn patch_incident_status(
     let rls_ctx = auth.rls_context();
     let mut tx = begin_rls_tx(&state.pool, &rls_ctx).await?;
 
+    let room_id: Uuid =
+        sqlx::query_scalar("SELECT room_id FROM public.facility_incidents WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| ApiError::not_found("Không tìm thấy phiếu sự cố"))?;
+    acquire_room_advisory_locks(&mut tx, &[room_id]).await?;
+
     #[derive(sqlx::FromRow)]
     struct Row {
         room_id: Uuid,
@@ -515,7 +565,8 @@ pub async fn patch_incident_status(
          SET status = $2::public.incident_status, \
              assigned_tier = $3::public.incident_handler_tier, \
              resolution_note = COALESCE($4, resolution_note), \
-             resolved_at = COALESCE($5, resolved_at), \
+             resolved_at = CASE WHEN $5::timestamptz IS NULL THEN NULL ELSE COALESCE(resolved_at, $5) END, \
+             room_impact_confirmed = TRUE, \
              assigned_to = COALESCE(assigned_to, $6), \
              updated_at = $7 \
          WHERE id = $1",
@@ -530,32 +581,7 @@ pub async fn patch_incident_status(
     .execute(&mut *tx)
     .await?;
 
-    // If resolved/closed, automatically restore room to 'available' when no other degrading incidents remain!
-    if is_resolved {
-        set_rls_context(&mut tx, &RlsContext::system_worker()).await?;
-        let remaining_blocking: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*)::bigint FROM public.facility_incidents \
-             WHERE room_id = $1 AND id <> $2 \
-               AND status IN ('open', 'triaged', 'in_progress', 'escalated_csvc') \
-               AND (auto_degraded_room = TRUE OR blocks_room = TRUE)",
-        )
-        .bind(cur.room_id)
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
-
-        if remaining_blocking == 0 {
-            sqlx::query(
-                "UPDATE public.rooms SET status = 'available', updated_at = $2 \
-                 WHERE id = $1 AND status IN ('degraded', 'maintenance')",
-            )
-            .bind(cur.room_id)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-        }
-        set_rls_context(&mut tx, &rls_ctx).await?;
-    }
+    refresh_incident_room_status(&mut tx, &rls_ctx, cur.room_id, now).await?;
 
     append_audit_in_tx(
         &mut tx,
@@ -738,29 +764,83 @@ pub async fn relocate_commit(
         ));
     }
 
-    let (to_room_code, to_kind, to_bookable): (String, String, bool) =
-        sqlx::query_as("SELECT code, kind::text, is_bookable FROM public.rooms WHERE id = $1")
-            .bind(payload.target_room_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| ApiError::not_found("Không tìm thấy phòng thay thế"))?;
-
-    if to_kind == "lab" || !to_bookable {
-        return Err(ApiError::unprocessable(
-            "lab_not_bookable",
-            "Phòng thí nghiệm không được phép đăng ký mượn hoặc làm phòng học thay thế.",
+    if inc.room_id == payload.target_room_id {
+        return Err(ApiError::bad_request(
+            "validation_failed",
+            "Phòng thay thế phải khác phòng gặp sự cố.",
+        ));
+    }
+    acquire_room_advisory_locks(&mut tx, &[inc.room_id, payload.target_room_id]).await?;
+    // Reread under the lock used by incident status changes.
+    let (tier, trade, status): (String, String, String) = sqlx::query_as(
+        "SELECT assigned_tier::text, assigned_trade::text, status::text
+         FROM public.facility_incidents WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| ApiError::not_found("Không tìm thấy phiếu sự cố"))?;
+    let tier = parse_incident_handler_tier(&tier);
+    let trade =
+        parse_maintenance_trade(&trade).unwrap_or(bk_domain::policy::MaintenanceTrade::AllTrades);
+    if !PolicyEngine::can_triage_incident(&auth.actor, inc.building_id, inc.lab_id, tier, trade) {
+        return Err(ApiError::forbidden(
+            "forbidden",
+            "Bạn không có quyền xác nhận dời phòng cho sự cố này.",
+        ));
+    }
+    if matches!(status.as_str(), "resolved" | "closed") {
+        return Err(ApiError::conflict(
+            "invalid_state_transition",
+            "Sự cố đã kết thúc.",
         ));
     }
 
-    // Deadlock-free sorted room advisory locks across source & target rooms
-    acquire_room_advisory_locks(&mut tx, &[inc.room_id, payload.target_room_id]).await?;
+    let (to_room_code, to_kind, to_bookable, to_status): (String, String, bool, String) =
+        sqlx::query_as(
+            "SELECT code, kind::text, is_bookable, status::text FROM public.rooms WHERE id = $1",
+        )
+        .bind(payload.target_room_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Không tìm thấy phòng thay thế"))?;
+    if to_kind == "lab" || !to_bookable {
+        return Err(ApiError::unprocessable(
+            "lab_not_bookable",
+            "Phòng này không thể đặt.",
+        ));
+    }
+    if matches!(to_status.as_str(), "maintenance" | "closed") {
+        return Err(ApiError::conflict(
+            "room_conflict",
+            "Phòng thay thế không hoạt động.",
+        ));
+    }
 
     let now = OffsetDateTime::now_utc();
     let relocated_allocation_id: Uuid = if let Some(alloc_id) = payload.allocation_id {
-        sqlx::query(
+        let (start_at, end_at): (OffsetDateTime, OffsetDateTime) = sqlx::query_as(
+            "SELECT lower(time_range), upper(time_range) FROM public.room_allocations
+             WHERE id = $1 AND room_id = $2 AND status IN ('active', 'checked_in') FOR UPDATE",
+        )
+        .bind(alloc_id)
+        .bind(inc.room_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| {
+            ApiError::not_found("Không tìm thấy lịch đang hoạt động của phòng gặp sự cố.")
+        })?;
+        super::bookings::ensure_timetable_available(
+            &mut tx,
+            payload.target_room_id,
+            start_at,
+            end_at,
+        )
+        .await?;
+        let affected = sqlx::query(
             "UPDATE public.room_allocations \
              SET room_id = $2, relocated_from_room_id = $3, relocation_incident_id = $4, updated_at = $5 \
-             WHERE id = $1 AND status IN ('active', 'checked_in')",
+             WHERE id = $1 AND room_id = $3 AND status IN ('active', 'checked_in')",
         )
         .bind(alloc_id)
         .bind(payload.target_room_id)
@@ -769,6 +849,12 @@ pub async fn relocate_commit(
         .bind(now)
         .execute(&mut *tx)
         .await?;
+        if affected.rows_affected() != 1 {
+            return Err(ApiError::conflict(
+                "room_conflict",
+                "Lịch phòng đã thay đổi.",
+            ));
+        }
         alloc_id
     } else {
         let start_at = match payload.start_at.as_deref() {
@@ -779,6 +865,13 @@ pub async fn relocate_commit(
             Some(e) => parse_rfc3339(e)?,
             None => start_at + Duration::hours(2),
         };
+        super::bookings::ensure_timetable_available(
+            &mut tx,
+            payload.target_room_id,
+            start_at,
+            end_at,
+        )
+        .await?;
         let title = payload
             .title
             .as_deref()

@@ -41,7 +41,7 @@ Every `4xx`/`5xx` response returns `application/json` (unknown `/api/*` paths al
 | **`404`** | `not_found` | Resource or API path does not exist (or hidden by RLS). |
 | **`409`** | `room_conflict`, `duplicate_assignment`, `invalid_state_transition` | Overlapping active room allocation (`btree_gist` `23P01`), duplicate unique key (`23505`), or invalid booking/exception state transition. |
 | **`422`** | `governance_violation`, `sod_violation`, `endorsement_required`, `invalid_group_size`, `quota_exceeded`, `lab_not_bookable`, `invalid_xlsx_schema` | Trigger `23514` (`building_manager` on `D5`/`TQB` or `system_admin` SoD), lab booking/relocation attempt, TQB group outside `3..=8` MSSVs or `>3/week`, unendorsed club approval, or invalid/multi-term `.xlsx`. |
-| **`429`** | `rate_limited` (includes `Retry-After` header) | Login GCRA (`10/min`), lab PIN reveal GCRA (`3/15 min`), Argon2 semaphore saturation, or `>8` concurrent SSE streams per user. |
+| **`429`** | `rate_limited` (includes `Retry-After` header) | Login GCRA (`10/min` per peer and email, plus `120/min` per peer), lab PIN reveal GCRA (`3/15 min`), Argon2 semaphore saturation, or `>8` concurrent SSE streams per user. |
 
 ---
 
@@ -94,7 +94,7 @@ Every `4xx`/`5xx` response returns `application/json` (unknown `/api/*` paths al
 | `POST` | `/api/v1/bookings/{id}/approve` | 4-tier approver (`building_manager` for `C7/B1/D8`; `library_manager` for `TQB`; `academic_affairs`/`facilities_manager` for standard halls; `school_office` for unit; bars `system_admin`) | Yes | Enforces 3-way SoD (`≠ requester`, `≠ endorser`) & `requires_endorsement` (`422`), acquires room advisory lock, commits `room_allocations` (`200` / `403` / `409 room_conflict` / `422`). |
 | `POST` | `/api/v1/bookings/{id}/reject` | Stage-1 endorser (if `pending_endorsement`) or Stage-2 approver | Yes | Transitions to `rejected` with `reason` (`200` / `403` / `409`). |
 | `POST` | `/api/v1/bookings/{id}/cancel` | Requester, `academic_affairs`, `library_manager`, or building `building_manager` | Yes | Transitions booking and linked `room_allocations` to `cancelled` (`200` / `403` / `409`). |
-| `POST` | `/api/v1/bookings/{id}/checkin` | Requester, `library_manager`, `security_guard`, or building `building_manager` | Yes | Optional `qr_token` match; marks booking & allocation `checked_in` (`200` / `403` / `409`). |
+| `POST` | `/api/v1/bookings/{id}/checkin` | Requester, `library_manager`, `security_guard`, or building `building_manager` | Yes | Checks an optional QR token and marks the booking and allocation checked in. Building-scoped staff are checked against the current allocation room. Callers without booking read access receive `id`, `room_code`, `status`, and `checked_in_at`. |
 | `GET` | `/api/v1/admin/club-authorizations` | `union_officer`, `student_affairs`, `system_admin` | No | Lists active & revoked `club_officer` authorization grants. |
 | `POST` | `/api/v1/admin/club-authorizations` | `union_officer`, `student_affairs`, `system_admin` | Yes | Grants a student `club_officer` scope for a specific club (`201` / `409 duplicate_assignment`). |
 | `DELETE` | `/api/v1/admin/club-authorizations/{id}` | `union_officer`, `student_affairs`, `system_admin` | Yes | Revokes a `club_officer` authorization (`200` / `404`). |
@@ -125,7 +125,9 @@ Every `4xx`/`5xx` response returns `application/json` (unknown `/api/*` paths al
 | `POST` | `/api/v1/incidents` | Any authenticated | Yes | Reports fault via `room_code` or `qr_token`. Deduplicates active 24h `(room_id, category)` tickets (`200 merged_duplicate: true`), else routes silently via 4-tier router, auto-degrades/blocks room if warranted (`201`). |
 | `PATCH` | `/api/v1/incidents/{id}/status` | `facilities_manager`, `academic_affairs`, trade `facilities_tech`, building `building_manager`, lab `lab_manager`/`ta_lab_assistant`, `library_manager` (TQB) | Yes | Updates `status` (`open`, `triaged`, `in_progress`, `escalated_csvc`, `resolved`, `closed`) & `resolution_note`. Auto-restores room to `available` once zero open degrading incidents remain (`200`). |
 | `POST` | `/api/v1/incidents/{id}/relocate-preview` | Any authenticated | Yes | Lists impacted active allocations and returns top-8 `fault_relocation` rooms from the 5-axis recommender. |
-| `POST` | `/api/v1/incidents/{id}/relocate-commit` | Same triager roles as `PATCH .../status` | Yes | Atomically moves/creates replacement allocation under sorted room advisory locks (`200` / `409 room_conflict` / `422 lab_not_bookable`). |
+| `POST` | `/api/v1/incidents/{id}/relocate-commit` | Same triager roles as `PATCH .../status` | Yes | Moves an active allocation from the incident room or creates a replacement under sorted room locks and checks the teaching timetable (`200` / `409 room_conflict` / `422 lab_not_bookable`). |
+
+A deduplicated report returns a ticket only when the reporter can read the existing ticket under the normal incident policy. Other reporters receive a receipt with `incident: null`. A triager must confirm room impact before an ordinary report can change room availability.
 
 ### 2.7 Security Watch Door Roster
 
@@ -143,4 +145,4 @@ Every `4xx`/`5xx` response returns `application/json` (unknown `/api/*` paths al
 | `DELETE` | `/api/v1/admin/roles/{id}` | `system_admin`, `school_office`, `student_affairs`, `union_officer` | Yes | Sets `revoked_at` & `revoked_by` (`200` / `404`). |
 | `GET` | `/api/v1/audit` | `system_admin` strictly | No | Paginated HMAC-SHA256 audit log (`page`, `page_size <= 200`, `action`, `resource_type`). |
 | `GET` | `/api/v1/audit/verify` | `system_admin` strictly | No | Recomputes & verifies the entire `audit_log` HMAC chain in constant time (`valid`, `checked_count`, `head_seq`, `head_hash_hex`, `tampered_seq`, `reason`). |
-| `GET` | `/api/v1/events/stream` | Any authenticated | No | Authenticated `text/event-stream` relaying `LISTEN bkspace_events` (max `8` connections/user -> `429`; `20 s` `: ping` keep-alive; `Last-Event-ID` support; events: `connected`, `bkspace_event`, `revoked`). |
+| `GET` | `/api/v1/events/stream` | Any authenticated | No | Authenticated `text/event-stream` with a generic `RESYNC` signal every 20 seconds and eight streams per user. Events are `connected`, `bkspace_event`, and `revoked`. The stream closes on expiry or revocation. |

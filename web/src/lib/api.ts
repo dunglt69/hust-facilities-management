@@ -722,7 +722,7 @@ export const api = {
     }),
 
   checkinBooking: (id: string, qrToken?: string | null) =>
-    apiFetch<BookingRecord>(`/api/v1/bookings/${encodeURIComponent(id)}/checkin`, {
+    apiFetch<BookingRecord | Pick<BookingRecord, 'id' | 'room_code' | 'status' | 'checked_in_at'>>(`/api/v1/bookings/${encodeURIComponent(id)}/checkin`, {
       method: 'POST',
       body: JSON.stringify({ qr_token: qrToken ?? undefined }),
     }),
@@ -819,7 +819,7 @@ export const api = {
   }) =>
     apiFetch<{
       merged_duplicate: boolean;
-      incident: FacilityIncident;
+      incident: FacilityIncident | null;
     }>('/api/v1/incidents', { method: 'POST', body: JSON.stringify(payload) }),
 
   updateIncidentStatus: (id: string, payload: { status: string; resolution_note?: string }) =>

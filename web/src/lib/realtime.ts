@@ -32,50 +32,15 @@ export function useRealtimeEvents(enabled: boolean, sessionKey?: string) {
 
     const handleRevoked = () => {
       if (closed) return;
+      source.close();
       void queryClient.invalidateQueries({ queryKey: ['auth-me'] });
     };
 
-    const handleEvent = (ev: MessageEvent) => {
+    const handleEvent = () => {
       if (closed) return;
       setStatus('connected');
       setLastEventAt(new Date().toLocaleTimeString('vi-VN', { hour12: false }));
-
-      let table = '';
-      try {
-        const parsed = JSON.parse(ev.data) as { table?: string; entity?: string; topic?: string };
-        table = parsed.table ?? parsed.entity ?? parsed.topic ?? '';
-      } catch {
-        // Heartbeat or plain frame
-      }
-
-      if (table.includes('booking') || table.includes('allocation')) {
-        void queryClient.invalidateQueries({ queryKey: ['bookings'] });
-        void queryClient.invalidateQueries({ queryKey: ['availability'] });
-        void queryClient.invalidateQueries({ queryKey: ['buildings'] });
-        void queryClient.invalidateQueries({ queryKey: ['campus-geojson'] });
-        void queryClient.invalidateQueries({ queryKey: ['security-roster'] });
-      } else if (table.includes('incident') || table.includes('room')) {
-        void queryClient.invalidateQueries({ queryKey: ['incidents'] });
-        void queryClient.invalidateQueries({ queryKey: ['availability'] });
-        void queryClient.invalidateQueries({ queryKey: ['buildings'] });
-        void queryClient.invalidateQueries({ queryKey: ['campus-geojson'] });
-      } else if (table.includes('lab')) {
-        void queryClient.invalidateQueries({ queryKey: ['labs'] });
-        void queryClient.invalidateQueries({ queryKey: ['lab-roster'] });
-        void queryClient.invalidateQueries({ queryKey: ['lab-exceptions'] });
-        void queryClient.invalidateQueries({ queryKey: ['lab-reveal-audit'] });
-      } else if (table.includes('security')) {
-        void queryClient.invalidateQueries({ queryKey: ['security-roster'] });
-      } else if (table.includes('tkb') || table.includes('term')) {
-        void queryClient.invalidateQueries({ queryKey: ['active-term'] });
-        void queryClient.invalidateQueries({ queryKey: ['availability'] });
-        void queryClient.invalidateQueries({ queryKey: ['buildings'] });
-        void queryClient.invalidateQueries({ queryKey: ['campus-geojson'] });
-      } else if (table.includes('role') || table.includes('audit') || table.includes('club')) {
-        void queryClient.invalidateQueries({ queryKey: ['admin-roles'] });
-        void queryClient.invalidateQueries({ queryKey: ['club-authorizations'] });
-        void queryClient.invalidateQueries({ queryKey: ['audit'] });
-      }
+      void queryClient.invalidateQueries({ type: 'active', refetchType: 'active' });
     };
 
     source.onmessage = handleEvent;

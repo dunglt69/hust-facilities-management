@@ -60,6 +60,7 @@ pub struct RoleAssignmentDto {
 #[derive(Debug, Clone)]
 pub struct AuthenticatedUser {
     pub session_id: Uuid,
+    pub session_expires_at: OffsetDateTime,
     pub user_id: Uuid,
     pub email: String,
     pub full_name: String,
@@ -232,6 +233,7 @@ async fn resolve_session_from_parts(
     #[derive(sqlx::FromRow)]
     struct SessionRow {
         session_id: Uuid,
+        session_expires_at: OffsetDateTime,
         csrf_secret: String,
         last_seen_at: OffsetDateTime,
         user_id: Uuid,
@@ -247,7 +249,7 @@ async fn resolve_session_from_parts(
     }
 
     let sess: Option<SessionRow> = sqlx::query_as(
-        "SELECT s.id AS session_id, s.csrf_secret, s.last_seen_at, \
+        "SELECT s.id AS session_id, s.expires_at AS session_expires_at, s.csrf_secret, s.last_seen_at, \
                 u.id AS user_id, u.email, u.full_name, u.student_or_staff_id, \
                 u.primary_role::text AS primary_role, u.unit_id, \
                 un.code AS unit_code, un.name_vi AS unit_name_vi, un.name_en AS unit_name_en, \
@@ -393,6 +395,7 @@ async fn resolve_session_from_parts(
 
     Ok(Some(AuthenticatedUser {
         session_id: sess.session_id,
+        session_expires_at: sess.session_expires_at,
         user_id: sess.user_id,
         email: sess.email,
         full_name: sess.full_name,
