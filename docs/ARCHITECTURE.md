@@ -28,7 +28,6 @@ flowchart LR
         RLS["FORCE ROW LEVEL SECURITY (7 Sensitive Tables)"]
         GiST["btree_gist Exclusion & Check Constraints / Triggers"]
         Vault["Encrypted Lab Credentials + Append-Only HMAC Audit"]
-        Notify["AFTER Triggers -> NOTIFY bkspace_events"]
     end
 
     UI -->|"Same-origin HTTP + HttpOnly Cookie + X-CSRF-Token"| MW
@@ -39,7 +38,7 @@ flowchart LR
     Dom -->|"Transaction-local set_config(app.user_id, app.user_role)"| RLS
     Xlsx -->|"Atomic single-term transaction"| GiST
     RLS --- GiST --- Vault
-    SSE -->|"Revalidate active session"| DB
+    SSE -->|"Revalidate active session"| Auth
 ```
 
 ### Runtime Topology
@@ -72,13 +71,15 @@ The browser client is treated as completely untrusted:
 
 ### Transactional Execution & Advisory Lock Ordering
 
-To guarantee ACID consistency without deadlocks across concurrent booking approvals, emergency relocations, lab PIN rotations, and audit appends, `crates/bk-server/src/db.rs` assigns three disjoint PostgreSQL transaction-scoped advisory lock namespaces:
+OUFM uses separate PostgreSQL transaction-scoped advisory locks for room allocations, audit appends, lab access, timetable imports, and group-study quotas.
 
 | Lock Namespace | SQL Call | Purpose |
 | :--- | :--- | :--- |
 | Namespace `1` | `pg_advisory_xact_lock(1, room.lock_key)` | Acquired in strictly ascending `lock_key` order (`acquire_room_advisory_locks`) before committing bookings or multi-room fault relocations. |
 | Namespace `2` | `pg_advisory_xact_lock(2, 0)` | Serializes append-only `public.audit_log` chain head reads and inserts inside `append_audit_in_tx`. |
-| Namespace `3` | `pg_advisory_xact_lock(3, lab.lock_key)` | Serializes lab credential rotations (`rotate_lab_credential_in_tx`) per lab so only one active primary PIN exists. |
+| Namespace `3` | `pg_advisory_xact_lock(3, lab.lock_key)` | Serializes roster changes, exception decisions, PIN reveals, and credential rotation for a lab. |
+| Namespace `4` | Timetable transaction lock | Import takes an exclusive lock. Booking and relocation checks hold a shared lock while validating the timetable. |
+| Namespace `5` | Requester transaction lock | Serializes quota checks and group-study booking creation for the same requester. |
 
 ### Authenticated SSE refresh
 

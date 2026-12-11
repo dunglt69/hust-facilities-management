@@ -26,5 +26,4 @@ keywords:
   - lean4
   - formal-verification
 license: MIT
-version: "1.0.0"
-date-released: "2026-12-03"
+version: "2.0.0"

@@ -1,6 +1,6 @@
 # OUFM PostgreSQL 18.7 Database Schema
 
-This document documents the relational schema, enums, integrity constraints, `btree_gist` exclusion guarantees, `FORCE ROW LEVEL SECURITY` policies, and security views defined across `migrations/0001_extensions_and_enums.sql` through `migrations/0007_oufm_upgrades.sql`.
+This document documents the relational schema, enums, integrity constraints, `btree_gist` exclusion guarantees, `FORCE ROW LEVEL SECURITY` policies, and security views defined across `migrations/0001_extensions_and_enums.sql` through `migrations/0009_incident_room_authorization.sql`.
 
 ---
 
@@ -20,6 +20,8 @@ Migrations execute in strict lexical order:
 5. `0005_lab_vault_and_incidents.sql` — Encrypted lab credentials, roster, exception requests, immutable reveal audit, incidents, security door checks.
 6. `0006_audit_rls_and_notify.sql` — `audit_log`, `actor_has_role()`, `v_security_daily_door_roster`, `bkspace_app` least-privilege grants, `FORCE RLS`, `LISTEN/NOTIFY` triggers.
 7. `0007_oufm_upgrades.sql` — `system_active_term` singleton, `rooms_labs_never_bookable`, `br_sod_endorser_ne_reviewer`, safety-briefing removal, and updated RLS policies.
+8. `0008_lab_and_role_authorization.sql` — Evaluates individual lab exception windows and scopes lab role administration and door-roster visibility.
+9. `0009_incident_room_authorization.sql` — Records triage confirmation and room status before incident impact.
 
 ---
 
@@ -85,13 +87,13 @@ Migrations execute in strict lexical order:
 - **`public.booking_requests`:** Workflow requests storing half-open `time_range TSTZRANGE`, `member_mssvs TEXT[]`, `club_id`, `requires_endorsement`, `endorsed_by`/`endorsed_at`, `reviewed_by`/`reviewed_at`, `checkin_qr_token`, and `status`.
 - **`public.room_allocations`:** Committed active/checked-in room occupancy slots linked to `booking_requests` and optional fault relocation metadata (`relocated_from_room_id`, `relocation_incident_id`).
 
-### 3.4 Lab Vault, Incidents, Security & Audit (`0005`, `0006`)
+### 3.4 Lab Vault, Incidents, Security & Audit (`0005`, `0006`, `0008`, `0009`)
 
 - **`public.lab_door_credentials`:** Stores strictly ciphertext envelopes: `encrypted_dek BYTEA(48)`, `dek_nonce BYTEA(12)`, `encrypted_pin BYTEA(20..64)`, `pin_nonce BYTEA(12)`, `kek_id`, `pin_dedup_hmac BYTEA(32)`, `valid_from`, `valid_until`, `is_active`, `hardware_sync_status`. Partial unique index `uq_ldc_active_primary_per_lab` guarantees at most one active primary credential per lab.
 - **`public.lab_access_roster`:** Active/revoked lab membership (`course_enrollment | research_member | approved_exception | lab_staff`) with partial unique index `uq_lar_active_lab_user`.
 - **`public.lab_exception_requests`:** After-hours or non-enrolled lab entry requests with `time_range TSTZRANGE` and SoD checks.
 - **`public.lab_credential_reveal_audit`:** Strictly append-only log (`trg_lab_reveal_audit_immutable`) recording every reveal and every denial with `watermark_nonce` and `ip_hash`.
-- **`public.facility_incidents`:** Fault tickets with `assigned_tier`, `assigned_trade`, `duplicate_count`, `sla_due_at`, `auto_degraded_room`, `blocks_room`, `reported_via_qr`, and partial active dedup index `idx_fi_dedup_active`.
+- **`public.facility_incidents`:** Fault tickets with `assigned_tier`, `assigned_trade`, `duplicate_count`, `sla_due_at`, `auto_degraded_room`, `blocks_room`, `room_impact_confirmed`, `reported_via_qr`, and partial active dedup index `idx_fi_dedup_active`.
 - **`public.security_door_checks`:** Guard patrol receipts (`unlocked | locked | patrol_ok | issue_flagged`).
 - **`public.audit_log`:** Strictly append-only (`trg_audit_log_immutable`) keyed HMAC-SHA256 chain (`seq BIGSERIAL PRIMARY KEY`, `prev_hash BYTEA(32)`, `entry_hash BYTEA(32)`, `key_id`, `payload JSONB`).
 
@@ -115,9 +117,9 @@ Migrations execute in strict lexical order:
 
 ---
 
-## 5. `FORCE ROW LEVEL SECURITY` Policy Matrix (Post-`0007`)
+## 5. `FORCE ROW LEVEL SECURITY` Policy Matrix
 
-Runtime role `bkspace_app` is `NOSUPERUSER NOBYPASSRLS`. All 7 tables below have `ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL SECURITY`. Every policy allows `ctx_is_worker()` (`app.user_role = 'system_worker'`) for narrow internal tasks; unset session variables fail closed (0 rows).
+Runtime role `bkspace_app` is `NOSUPERUSER NOBYPASSRLS`. All 7 tables below have `ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL SECURITY`. Policies evaluate the transaction's user and role. Specific policies admit the system worker for internal tasks.
 
 | Protected Table | `SELECT` Visibility (Across 15 `hust_role` Values) | `INSERT` Authority | `UPDATE` Authority |
 | :--- | :--- | :--- | :--- |
@@ -126,14 +128,14 @@ Runtime role `bkspace_app` is `NOSUPERUSER NOBYPASSRLS`. All 7 tables below have
 | **`lab_access_roster`** | Own rows (`user_id`); scoped `lab_manager`/`ta_lab_assistant`; `lecturer`, `school_office`, `academic_affairs`, `system_admin`. | Scoped `lab_manager`/`ta_lab_assistant`, lab/unit `lecturer`, or unit `school_office`. | Scoped `lab_manager`/`ta_lab_assistant`, lab/unit `lecturer`, or unit `school_office`. |
 | **`lab_exception_requests`** | Own rows (`requester_id`), `sponsor_lecturer_id`, scoped `lab_manager`/`ta_lab_assistant`, lab/unit `lecturer`, unit `school_office`, building `building_manager`, `academic_affairs`, `system_admin`. | Own `requester_id` with `reviewed_by IS NULL`; explicitly blocks `security_guard`. | `requester_id`, `sponsor_lecturer_id`, scoped `lab_manager`, lab/unit `lecturer`, unit `school_office`. |
 | **`facility_incidents`** | `reporter_id`, `assigned_to`, `facilities_manager`, `facilities_tech`, `academic_affairs`, `school_office`, `system_admin`, building-scoped `building_manager`/`security_guard`, lab-scoped `lab_manager`/`ta_lab_assistant`, `library_manager` (TQB tier). | Any authenticated user (`reporter_id = ctx_user_id()`). | `facilities_manager`, `academic_affairs`, trade-matched `facilities_tech`, building `building_manager`, lab `lab_manager`/`ta_lab_assistant`, `library_manager` (TQB); `WITH CHECK` blocks `student` & `security_guard`. |
-| **`user_role_assignments`** | `ctx_is_auth_system()`, own `user_id`, `system_admin`, `student_affairs`, `school_office`, plus `union_officer` (for `role = 'club_officer'` rows). | `system_admin` (all), `school_office` (`lab_manager`/`ta_lab_assistant`), `student_affairs` & `union_officer` (`club_officer`). | Same role scope as `INSERT`. |
+| **`user_role_assignments`** | Own grants; system admin; school office for lab roles in its school; student affairs and union officers for club roles; system authentication context. | System admin; school office for lab roles in its school; student affairs and union officers for club roles; system worker. | Same scoped authority as insert. |
 | **`audit_log`** | Strictly `system_admin` (and `system_worker`). | Strictly `system_worker` via `append_audit_in_tx()`. | **Prohibited** (`REVOKE` + immutable trigger). |
 
 ---
 
 ## 6. PIN-Free Security View: `v_security_daily_door_roster`
 
-Defined with `WITH (security_barrier = true)` in `migrations/0006_audit_rls_and_notify.sql` (lines 110–194):
+Defined with `WITH (security_barrier = true)` in `0006_audit_rls_and_notify.sql` and updated in `0008_lab_and_role_authorization.sql`:
 
 - **Columns Exposed (15 columns, ZERO credential/PIN fields):** `allocation_id`, `building_id`, `building_code`, `room_id`, `room_code`, `activity_title`, `schedule_kind`, `open_at`, `close_at`, `pic_name`, `pic_email`, `is_after_hours`, `entry_source`, `latest_check_action`, `latest_checked_at`.
 - **Union Composition:**

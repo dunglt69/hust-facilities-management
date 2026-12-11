@@ -1,5 +1,7 @@
 # Online University Facilities Management (OUFM)
 
+**Version 2.0.0** · [Upgrade from 1.0.0](#upgrade-from-100)
+
 [![CI](https://github.com/dunglt69/hust-facilities-management/actions/workflows/ci.yml/badge.svg)](https://github.com/dunglt69/hust-facilities-management/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/Rust-Edition_2024-DEA584?style=flat&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Axum](https://img.shields.io/badge/Axum-0.8.9-3B82F6?style=flat)](https://github.com/tokio-rs/axum)
@@ -43,7 +45,7 @@ Full-stack campus room availability, 3D geospatial directory, multi-workflow boo
 ├── crates/
 │   ├── bk-domain/             # Pure domain core: policy, recommender, vault, audit, time_slots
 │   └── bk-server/             # Axum 0.8.9 server, RLS DB layer, pure-Rust XLSX parser, seeder
-├── migrations/                # PostgreSQL 18.7 SQL migrations (0001..0007)
+├── migrations/                # PostgreSQL 18.7 SQL migrations (0001..0009)
 ├── web/                       # React 19 + TypeScript + Vite 8 + MapLibre GL 3D SPA
 ├── formal/                    # Lean 4.36.0 formal specification (OufmSpec — 121 theorems)
 ├── data/                      # Synthetic seed JSON, 3D OSM campus GeoJSON, ETL summary
@@ -71,7 +73,7 @@ Full-stack campus room availability, 3D geospatial directory, multi-workflow boo
 
 - **Rust** toolchain (`cargo`, `rustc` supporting Edition 2024)
 - **PostgreSQL 18.7+** (`initdb`, `pg_ctl`, `psql`, `pg_isready` on `PATH`, or configured via `OUFM_PG_BIN` / `OUFM_TOOLS_DIR`)
-- **Node.js 20+** and **pnpm** (on `PATH`, or configured via `OUFM_NODE_BIN`)
+- **Node.js 22.12+** and **pnpm** (on `PATH`, or configured via `OUFM_NODE_BIN`)
 - **Lean 4.36.0 (`lake`)** *(optional, for reproducing formal proofs)*
 
 ### 1. Configure Environment
@@ -82,9 +84,9 @@ Copy `.env.example` to `.env` and populate local database settings and cryptogra
 cp .env.example .env
 ```
 
-### 2. Start PostgreSQL 18.7, Apply Migrations & Seed Data
+### 2. Initialize a New Development Database
 
-Using the portable Windows PowerShell scripts (run from a **non-Administrator** PowerShell 5.1+ shell; chains sequential commands with `;`):
+Apply migrations `0001` through `0009` in order for a fresh database. The Windows commands below recreate the local development database and load sample data. Use a non-elevated PowerShell 5.1+ session.
 
 ```powershell
 # Optional: if binaries live outside system PATH, point env vars first:
@@ -96,10 +98,13 @@ Using the portable Windows PowerShell scripts (run from a **non-Administrator** 
 .\scripts\seed-db.ps1
 ```
 
-On Linux/macOS (or any existing PostgreSQL 18.7 instance with non-superuser `NOBYPASSRLS` role `bkspace_app` and extensions `btree_gist` + `pgcrypto`):
+On Linux/macOS, start with a fresh PostgreSQL 18.7 database and a `NOSUPERUSER NOBYPASSRLS` runtime role named `bkspace_app`. Set `ADMIN_DATABASE_URL` to the administrator connection and `DATABASE_URL` to the runtime connection.
 
 ```bash
-for f in migrations/*.sql; do psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"; done
+for f in migrations/[0-9][0-9][0-9][0-9]_*.sql; do
+  psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f" || exit 1
+done
+# Optional development data
 cargo run --release --bin bkspace-server -- --seed data/hust_seed.json
 ```
 
@@ -113,6 +118,12 @@ cargo run --release --bin bkspace-server
 On Windows PowerShell you can also run `.\scripts\run-dev.ps1` (and `.\scripts\db-stop.ps1` to stop the isolated `.pgdata` cluster).
 
 ---
+
+## Upgrade from 1.0.0
+
+1. Back up the database and stop the old backend. For a database at migration `0007`, apply `0008_lab_and_role_authorization.sql` and then `0009_incident_room_authorization.sql` using an administrator connection. Keep the existing database and data.
+2. Build the frontend and deploy it with the updated backend. See the [API contract](docs/API_CONTRACT.md) for the check-in receipt, duplicate incident response, and SSE changes.
+3. Review standing lab grants that overlapped approved exceptions. Reissue valid grants where the original access interval could not be recovered. Review legacy room closures whose original room status was not recorded.
 
 ## Verification & Formal Proofs
 
@@ -184,7 +195,7 @@ If you use or reference this repository, click **"Cite this repository"** in the
   author  = {Le, Tri Dung},
   title   = {Online University Facilities Management (OUFM)},
   year    = {2026},
-  version = {1.0.0},
+  version = {2.0.0},
   url     = {https://github.com/dunglt69/hust-facilities-management}
 }
 ```

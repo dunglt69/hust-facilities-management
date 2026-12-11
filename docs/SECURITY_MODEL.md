@@ -9,7 +9,7 @@ This document specifies the threat model, defense-in-depth controls, cryptograph
 | Threat Class | Adversary Capability | Primary Defenses |
 | :--- | :--- | :--- |
 | **Credential Stuffing & Enumeration** | Automated login probing against `/api/v1/auth/login` | Bounded Argon2id (`m=19456 KiB, t=2, p=1`), constant-time `DUMMY_PHC_HASH` verification, bounded GCRA rate limiting (`10/min` per peer and email plus `120/min` per peer). |
-| **Session Hijacking & XSS Token Theft** | Malicious scripts or network interception attempting to steal session tokens | `bkspace_sid` opaque 256-bit token in `HttpOnly; SameSite=Strict` (+ `Secure` over HTTPS) cookie; DB stores only `SHA-256(token)`; strict CSP; instant logout revocation across DB & SSE. |
+| **Session Hijacking & XSS Token Theft** | Malicious scripts or network interception attempting to steal session tokens | `bkspace_sid` opaque 256-bit token in `HttpOnly; SameSite=Strict` (+ `Secure` over HTTPS) cookie; DB stores only `SHA-256(token)`; strict CSP; session expiry and logout checked by SSE. |
 | **Cross-Site Request Forgery (CSRF)** | Third-party page submitting authenticated state-changing requests | Layered `Sec-Fetch-Site` check + `Origin` allowlist + session-bound HMAC-SHA256 `X-CSRF-Token` verified in constant time. |
 | **Horizontal / Vertical Privilege Escalation** | Tampered client UI, forged role claims, or direct API calls | Live DB resolution from `user_role_assignments` per request; `PolicyEngine` checks; PostgreSQL `FORCE ROW LEVEL SECURITY` (`NOBYPASSRLS` `bkspace_app`). |
 | **Unauthorized Lab Door PIN Disclosure** | Curious `security_guard`, `building_manager`, `system_admin`, revoked student, or DB snapshot reader | 2-layer AES-256-GCM envelope encryption with per-lab AAD; hard role bans in PolicyEngine + handlers + RLS; `v_security_daily_door_roster` PIN-free view; GCRA `3/15 min`; auto-rotation on revocation. |
@@ -33,7 +33,7 @@ This document specifies the threat model, defense-in-depth controls, cryptograph
 - `generate_session_material()` draws `32` bytes (`256` bits) from OS CSPRNG (`getrandom`), encodes URL-safe base64 without padding, and persists only `SHA-256(token)` (`BYTEA`, 32 bytes) in `public.user_sessions`.
 - Cookie format: `bkspace_sid=<token>; HttpOnly; SameSite=Strict; Path=/; Max-Age=<ttl>` (adds `; Secure` when `BKSPACE_HTTPS=true` or `BKSPACE_ENV=production`). Default TTL is `12 hours` (`43,200 s`, clamped `900 s..7 days`).
 - `user_sessions` stores zero role snapshots; active grants are queried from `user_role_assignments` on every request, so role revocations take effect immediately.
-- **Explicit Logout Revocation:** `POST /api/v1/auth/logout` sets `user_sessions.revoked_at = now()`, clears the cookie (`Max-Age=0`), records an `auth.logout` HMAC audit entry, and broadcasts `RevocationSignal::Session(session_id)` to disconnect active SSE connections immediately.
+- **Explicit Logout Revocation:** `POST /api/v1/auth/logout` sets `user_sessions.revoked_at = now()`, clears the cookie (`Max-Age=0`), records an `auth.logout` HMAC audit entry, and signals SSE streams on the same server to close. Streams also check session validity against PostgreSQL every 20 seconds and close at expiry.
 
 ---
 
